@@ -1,6 +1,9 @@
-# Strategy spec v0. Source of truth: Forex_Obsidian/Forex Bot/Backtest Plan - RSI 2 Hills.md
+# Strategy spec v0. Source of truth: Forex_Obsidian/Forex Bot/RSI 2 Hills/Backtest Plan - RSI 2 Hills.md
 symbol: XAUUSD
-timeframe: 30min          # input: 15min | 30min | 1h | ...
+timeframe: 30min          # 5min | 15min | 30min | 1h
+
+data:
+  dir: ~/XAUUSD           # XAUUSD_<year>_S10.csv, 10-second bid/ask, UTC
 
 indicators:
   rsi_len: 14

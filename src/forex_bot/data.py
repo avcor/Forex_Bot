@@ -1,152 +1,124 @@
-"""Load M1 bars from CSV exports, normalise to one schema, resample to any timeframe.
+"""Load the yearly 10-second bid/ask files and resample them to any timeframe.
 
-Canonical schema (index = tz-aware UTC bar-open time, sorted, unique):
-    open, high, low, close : bid prices
-    spread                 : ask - bid at bar open, in price units (e.g. 0.25 = $0.25/oz)
-    tick_volume            : tick count (NOT real volume)
+Every frame, 10-second or resampled, has the same columns. The index is the bar's OPEN time (UTC):
+    bid_open, bid_high, bid_low, bid_close, bid_volume
+    ask_open, ask_high, ask_low, ask_close, ask_volume
+    spread_open, spread_close : ask - bid at the bar's first and last quote, in $
+
+A bar is only known once it has closed, at index + timeframe. Periods without quotes
+(weekends, holidays, the daily break) have no bar; nothing is ever filled in.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import yaml
+from pyarrow import csv
 
-COLUMNS = ["open", "high", "low", "close", "spread", "tick_volume"]
+AGG = {
+    f"{side}_{field}": how
+    for side in ("bid", "ask")
+    for field, how in [("open", "first"), ("high", "max"), ("low", "min"), ("close", "last"), ("volume", "sum")]
+} | {"spread_open": "first", "spread_close": "last"}
+COLUMNS = list(AGG)
+
+S10 = pd.Timedelta("10s")
+DAY = pd.Timedelta("1D")
+
+
+def load_config(path: str | Path) -> dict:
+    return yaml.safe_load(Path(path).read_text())
 
 
 # ---------------------------------------------------------------------------
-# MT5 (XM) export:  Symbols -> Bars -> Export Bars
-# Tab-separated: <DATE> <TIME> <OPEN> <HIGH> <LOW> <CLOSE> <TICKVOL> <VOL> <SPREAD>
-# Times are broker SERVER time; spread is in points.
+# 10-second bars
 # ---------------------------------------------------------------------------
-def server_to_utc(ts: pd.DatetimeIndex, base_offset_h: int = 2, us_dst: bool = True) -> pd.DatetimeIndex:
-    """Convert naive broker-server timestamps to UTC.
+def load_s10(data_dir: str | Path, year: int, symbol: str = "XAUUSD") -> pd.DataFrame:
+    """One year of 10-second bars. Stops on bad data instead of repairing it."""
+    path = Path(data_dir).expanduser() / f"{symbol}_{year}_S10.csv"
+    df = csv.read_csv(path).to_pandas()
+    if list(df.columns) != ["time_utc", *COLUMNS]:
+        raise ValueError(f"{path.name}: unexpected columns {list(df.columns)}")
+    df = df.set_index(pd.DatetimeIndex(df.pop("time_utc"), name="time_utc").tz_localize("UTC"))
+    _check(df, year, path.name)
+    return df
 
-    Most MT5 brokers (XM included, verify on yours) run on UTC+2, moving to UTC+3
-    while US daylight saving is active, so that the daily candle closes at 17:00 New York.
+
+def _check(df: pd.DataFrame, year: int, name: str) -> None:
+    def stop_if(bad: np.ndarray, what: str) -> None:
+        if bad.any():
+            raise ValueError(f"{name}: {int(bad.sum())} bars with {what}, first at {df.index[bad.argmax()]}")
+
+    if df.empty:
+        raise ValueError(f"{name}: no bars")
+    stop_if(df.isna().any(axis=1).to_numpy(), "missing values")
+    stop_if(df.index.year != year, f"a time outside {year}")
+    stop_if(df.index != df.index.floor(S10), "a time off the 10-second grid")
+    stop_if(np.r_[False, np.diff(df.index.asi8) <= 0], "a duplicate or out-of-order time")
+    for side in ("bid", "ask"):
+        o, h, l, c = (df[f"{side}_{f}"].to_numpy() for f in ("open", "high", "low", "close"))
+        stop_if(l <= 0, f"{side} price <= 0")
+        stop_if((h < np.maximum(o, c)) | (l > np.minimum(o, c)), f"{side} high/low not containing open/close")
+    for f in ("open", "close"):
+        spread = (df[f"ask_{f}"] - df[f"bid_{f}"]).to_numpy()
+        stop_if(spread < 0, f"ask below bid at the {f}")
+        stop_if(np.abs(spread - df[f"spread_{f}"].to_numpy()) > 0.0015, f"spread_{f} not equal to ask - bid")
+
+
+# ---------------------------------------------------------------------------
+# Resampling
+# ---------------------------------------------------------------------------
+def resample(bars: pd.DataFrame, tf: str, day_roll_hour: int = 22) -> pd.DataFrame:
+    """Combine bars into `tf` bars: '5min', '15min', '30min', '1h', '4h', '1D', ...
+
+    Intraday bars are counted from 00:00 UTC. Daily bars run from `day_roll_hour` to
+    `day_roll_hour` UTC, so the bar labelled Monday 22:00 is Tuesday's trading day.
     """
-    approx_utc = (ts - pd.Timedelta(hours=base_offset_h)).tz_localize("UTC")
-    if not us_dst:
-        return approx_utc
-    ny_dst = approx_utc.tz_convert("America/New_York").map(lambda t: bool(t.dst()))
-    return approx_utc - pd.to_timedelta(np.where(ny_dst, 1, 0), unit="h")
+    step = pd.Timedelta(tf)
+    if step < S10 or step > DAY or step % S10 or DAY % step:
+        raise ValueError(f"{tf}: a timeframe must be a multiple of 10 s that divides a day evenly")
+    offset = pd.Timedelta(hours=day_roll_hour) if step == DAY else pd.Timedelta(0)
+    # One group per bar that has quotes, so empty periods never appear at all.
+    group = (bars.index - offset).floor(step) + offset
+    return bars.groupby(group).agg(AGG).rename_axis("time_utc")
 
 
-def load_mt5_csv(path: str | Path, point: float = 0.01, base_offset_h: int = 2, us_dst: bool = True) -> pd.DataFrame:
-    raw = pd.read_csv(path, sep="\t")
-    raw.columns = [c.strip("<>").lower() for c in raw.columns]
-    ts = pd.to_datetime(raw["date"] + " " + raw["time"], format="%Y.%m.%d %H:%M:%S")
-    df = pd.DataFrame(
-        {
-            "open": raw["open"].to_numpy(float),
-            "high": raw["high"].to_numpy(float),
-            "low": raw["low"].to_numpy(float),
-            "close": raw["close"].to_numpy(float),
-            "spread": raw["spread"].to_numpy(float) * point,
-            "tick_volume": raw["tickvol"].to_numpy(float),
-        },
-        index=server_to_utc(pd.DatetimeIndex(ts), base_offset_h, us_dst),
-    )
-    return _clean(df)
+def load_bars(
+    data_dir: str | Path, years: Iterable[int], tf: str, symbol: str = "XAUUSD", day_roll_hour: int = 22
+) -> pd.DataFrame:
+    """`tf` bars for several years, read one file at a time to keep memory low."""
+    years = sorted(set(years))
+    if not years:
+        raise ValueError("no years given")
+    parts = [resample(load_s10(data_dir, y, symbol), tf, day_roll_hour) for y in years]
+    # Again on the joined parts: a daily bar can start on 31 Dec and end on 1 Jan.
+    return resample(pd.concat(parts), tf, day_roll_hour)
 
 
-# ---------------------------------------------------------------------------
-# Dukascopy web export (separate BID and ASK files, GMT):
-# "Gmt time,Open,High,Low,Close,Volume"  with  "03.01.2024 00:00:00.000"
-# ---------------------------------------------------------------------------
-def _read_dukascopy(path: str | Path) -> pd.DataFrame:
-    raw = pd.read_csv(path)
-    raw.columns = [c.strip().lower() for c in raw.columns]
-    tcol = raw.columns[0]
-    idx = pd.to_datetime(raw[tcol], format="%d.%m.%Y %H:%M:%S.%f").dt.tz_localize("UTC")
-    out = raw.drop(columns=[tcol]).set_index(pd.DatetimeIndex(idx))
-    return out
+def load_split(cfg: dict, splits: str | Iterable[str], tf: str | None = None) -> pd.DataFrame:
+    """Bars for the named split(s) in the config: 'dev', 'validation', 'holdout'.
 
-
-def load_dukascopy_csv(bid_path: str | Path, ask_path: str | Path) -> pd.DataFrame:
-    bid = _read_dukascopy(bid_path)
-    ask = _read_dukascopy(ask_path)
-    bid, ask = bid.align(ask, join="inner", axis=0)
-    df = pd.DataFrame(
-        {
-            "open": bid["open"],
-            "high": bid["high"],
-            "low": bid["low"],
-            "close": bid["close"],
-            "spread": ask["open"] - bid["open"],
-            "tick_volume": bid["volume"],
-        }
-    )
-    # Dukascopy fills non-trading minutes with flat zero-volume bars: drop them.
-    df = df[df["tick_volume"] > 0]
-    return _clean(df)
-
-
-# ---------------------------------------------------------------------------
-# HistData.com "Generic ASCII" M1:  20150101 180100;open;high;low;close;0
-# BID prices only, no spread, no volume.
-# Timestamps: HistData documents "EST without daylight saving", but the XAUUSD
-# files follow New York local time WITH daylight saving: read as fixed UTC-5, the
-# daily break sits at 22:00-23:00 UTC all year, while the real session (and
-# Dukascopy) moves it to 21:00-22:00 UTC in US summer. So: America/New_York.
-# DST switches happen on Sunday 02:00 NY, when gold is closed, so no ambiguity.
-# ---------------------------------------------------------------------------
-def load_histdata_csv(path: str | Path) -> pd.DataFrame:
-    raw = pd.read_csv(path, sep=";", header=None, names=["ts", "open", "high", "low", "close", "volume"])
-    ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S")
-    idx = pd.DatetimeIndex(ts).tz_localize("America/New_York", ambiguous="raise", nonexistent="raise").tz_convert("UTC")
-    df = pd.DataFrame(
-        {
-            "open": raw["open"].to_numpy(float),
-            "high": raw["high"].to_numpy(float),
-            "low": raw["low"].to_numpy(float),
-            "close": raw["close"].to_numpy(float),
-            "spread": np.nan,  # unknown: filled later by the spread model
-            "tick_volume": np.nan,
-        },
-        index=idx,
-    )
-    return _clean(df)
-
-
-def _clean(df: pd.DataFrame) -> pd.DataFrame:
-    df = df[~df.index.duplicated(keep="last")].sort_index()
-    bad = (df["high"] < df[["open", "close"]].max(axis=1)) | (df["low"] > df[["open", "close"]].min(axis=1))
-    if bad.any():
-        raise ValueError(f"{int(bad.sum())} bars have high/low inconsistent with open/close")
-    if (df["spread"] < 0).any():
-        raise ValueError("negative spread found")
-    return df[COLUMNS]
-
-
-# ---------------------------------------------------------------------------
-# Resample
-# ---------------------------------------------------------------------------
-def resample(m1: pd.DataFrame, tf: str) -> pd.DataFrame:
-    """Resample M1 bars to `tf` (e.g. '15min', '30min', '1h').
-
-    Bars are labelled by their OPEN time. `spread` is the spread at the bar's open,
-    because all fills happen at the next bar's open. Empty periods (weekends, breaks)
-    are dropped, never forward-filled.
+    Nothing loads the holdout unless it is named: it is run ONCE, at the end.
     """
-    agg = {
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last",
-        "spread": "first",
-        "tick_volume": "sum",
-    }
-    out = m1.resample(tf, label="left", closed="left").agg(agg)
-    return out.dropna(subset=["open"])
+    names = [splits] if isinstance(splits, str) else list(splits)
+    spans = [tuple(pd.Timestamp(d, tz="UTC") for d in cfg["splits"][n]) for n in names]
+    years = {y for start, end in spans for y in range(start.year, end.year + 1)}
+    bars = load_bars(
+        cfg["data"]["dir"], years, tf or cfg["timeframe"], cfg["symbol"], cfg["sr"]["day_roll_utc_hour"]
+    )
+    keep = np.zeros(len(bars), dtype=bool)
+    for start, end in spans:
+        keep |= (bars.index >= start) & (bars.index < end + DAY)
+    return bars[keep]
 
 
-def save_parquet(df: pd.DataFrame, path: str | Path) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(path)
-
-
-def load_parquet(path: str | Path) -> pd.DataFrame:
-    return pd.read_parquet(path)
+def side(bars: pd.DataFrame, which: str) -> pd.DataFrame:
+    """The 'bid' or 'ask' half as plain open/high/low/close, the shape the indicators expect."""
+    if which not in ("bid", "ask"):
+        raise ValueError(f"side must be 'bid' or 'ask', not {which!r}")
+    fields = ["open", "high", "low", "close"]
+    return bars[[f"{which}_{f}" for f in fields]].set_axis(fields, axis=1)
