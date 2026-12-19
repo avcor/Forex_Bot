@@ -52,4 +52,5 @@ def test_atr_constant_range():
 
 def test_sma():
     s = sma(pd.Series([1.0, 2, 3, 4]), 2)
-    assert np.isnan(s.iloc[0]) and s.iloc[3] == 3.5
+    assert np.isnan(s.iloc[0])
+    assert s.iloc[3] == 3.5

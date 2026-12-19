@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -30,8 +31,17 @@ S10 = pd.Timedelta("10s")
 DAY = pd.Timedelta("1D")
 
 
-def load_config(path: str | Path) -> dict:
-    return yaml.safe_load(Path(path).read_text())
+def load_config(path: str | Path) -> dict[str, Any]:
+    cfg: dict[str, Any] = yaml.safe_load(Path(path).read_text())
+    return cfg
+
+
+def bar_times(bars: pd.DataFrame) -> pd.DatetimeIndex:
+    """The bars' open times. Stops if they are not UTC, so no other timezone gets in unnoticed."""
+    times = bars.index
+    if not isinstance(times, pd.DatetimeIndex) or str(times.tz) != "UTC":
+        raise ValueError("bars must be indexed by UTC time")
+    return times
 
 
 # ---------------------------------------------------------------------------
@@ -40,7 +50,7 @@ def load_config(path: str | Path) -> dict:
 def load_s10(data_dir: str | Path, year: int, symbol: str = "XAUUSD") -> pd.DataFrame:
     """One year of 10-second bars. Stops on bad data instead of repairing it."""
     path = Path(data_dir).expanduser() / f"{symbol}_{year}_S10.csv"
-    df = csv.read_csv(path).to_pandas()
+    df: pd.DataFrame = csv.read_csv(path).to_pandas()
     if list(df.columns) != ["time_utc", *COLUMNS]:
         raise ValueError(f"{path.name}: unexpected columns {list(df.columns)}")
     df = df.set_index(pd.DatetimeIndex(df.pop("time_utc"), name="time_utc").tz_localize("UTC"))
@@ -49,20 +59,25 @@ def load_s10(data_dir: str | Path, year: int, symbol: str = "XAUUSD") -> pd.Data
 
 
 def _check(df: pd.DataFrame, year: int, name: str) -> None:
+    times = bar_times(df)
+
     def stop_if(bad: np.ndarray, what: str) -> None:
         if bad.any():
-            raise ValueError(f"{name}: {int(bad.sum())} bars with {what}, first at {df.index[bad.argmax()]}")
+            raise ValueError(f"{name}: {int(bad.sum())} bars with {what}, first at {times[int(bad.argmax())]}")
 
     if df.empty:
         raise ValueError(f"{name}: no bars")
     stop_if(df.isna().any(axis=1).to_numpy(), "missing values")
-    stop_if(df.index.year != year, f"a time outside {year}")
-    stop_if(df.index != df.index.floor(S10), "a time off the 10-second grid")
-    stop_if(np.r_[False, np.diff(df.index.asi8) <= 0], "a duplicate or out-of-order time")
+    stop_if(times.year != year, f"a time outside {year}")
+    stop_if(times != times.floor(S10), "a time off the 10-second grid")
+    stop_if(np.r_[False, np.diff(times.asi8) <= 0], "a duplicate or out-of-order time")
     for side in ("bid", "ask"):
-        o, h, l, c = (df[f"{side}_{f}"].to_numpy() for f in ("open", "high", "low", "close"))
-        stop_if(l <= 0, f"{side} price <= 0")
-        stop_if((h < np.maximum(o, c)) | (l > np.minimum(o, c)), f"{side} high/low not containing open/close")
+        open_, high, low, close = (df[f"{side}_{f}"].to_numpy() for f in ("open", "high", "low", "close"))
+        stop_if(low <= 0, f"{side} price <= 0")
+        stop_if(
+            (high < np.maximum(open_, close)) | (low > np.minimum(open_, close)),
+            f"{side} high/low not containing open/close",
+        )
     for f in ("open", "close"):
         spread = (df[f"ask_{f}"] - df[f"bid_{f}"]).to_numpy()
         stop_if(spread < 0, f"ask below bid at the {f}")
@@ -83,7 +98,7 @@ def resample(bars: pd.DataFrame, tf: str, day_roll_hour: int = 22) -> pd.DataFra
         raise ValueError(f"{tf}: a timeframe must be a multiple of 10 s that divides a day evenly")
     offset = pd.Timedelta(hours=day_roll_hour) if step == DAY else pd.Timedelta(0)
     # One group per bar that has quotes, so empty periods never appear at all.
-    group = (bars.index - offset).floor(step) + offset
+    group = (bar_times(bars) - offset).floor(step) + offset
     return bars.groupby(group).agg(AGG).rename_axis("time_utc")
 
 
@@ -99,7 +114,7 @@ def load_bars(
     return resample(pd.concat(parts), tf, day_roll_hour)
 
 
-def load_split(cfg: dict, splits: str | Iterable[str], tf: str | None = None) -> pd.DataFrame:
+def load_split(cfg: dict[str, Any], splits: str | Iterable[str], tf: str | None = None) -> pd.DataFrame:
     """Bars for the named split(s) in the config: 'dev', 'validation', 'holdout'.
 
     Nothing loads the holdout unless it is named: it is run ONCE, at the end.
@@ -107,9 +122,7 @@ def load_split(cfg: dict, splits: str | Iterable[str], tf: str | None = None) ->
     names = [splits] if isinstance(splits, str) else list(splits)
     spans = [tuple(pd.Timestamp(d, tz="UTC") for d in cfg["splits"][n]) for n in names]
     years = {y for start, end in spans for y in range(start.year, end.year + 1)}
-    bars = load_bars(
-        cfg["data"]["dir"], years, tf or cfg["timeframe"], cfg["symbol"], cfg["sr"]["day_roll_utc_hour"]
-    )
+    bars = load_bars(cfg["data"]["dir"], years, tf or cfg["timeframe"], cfg["symbol"], cfg["sr"]["day_roll_utc_hour"])
     keep = np.zeros(len(bars), dtype=bool)
     for start, end in spans:
         keep |= (bars.index >= start) & (bars.index < end + DAY)

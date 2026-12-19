@@ -27,6 +27,8 @@ import pandas as pd
 import pyarrow as pa
 from pyarrow import csv
 
+from forex_bot.data import bar_times
+
 TICK = np.dtype([("ms", ">i4"), ("ask", ">i4"), ("bid", ">i4"), ("ask_volume", ">f4"), ("bid_volume", ">f4")])
 HOUR_MS, BAR_MS, PRICE_SCALE = 3_600_000, 10_000, 1000.0
 
@@ -73,7 +75,7 @@ def write_csv(s10: pd.DataFrame, path: Path) -> None:
             out[col] = [float(f"{x:.6g}") for x in v]
         else:
             out[col] = out[col].round(3)
-    out.index = out.index.tz_convert(None).as_unit("s")  # written as plain "YYYY-MM-DD HH:MM:SS", UTC
+    out.index = bar_times(out).tz_convert(None).as_unit("s")  # written as plain "YYYY-MM-DD HH:MM:SS", UTC
     table = pa.Table.from_pandas(out.reset_index(), preserve_index=False)
     csv.write_csv(table, path, csv.WriteOptions(quoting_style="none"))
 
