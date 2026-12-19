@@ -1,0 +1,48 @@
+# Strategy spec v0. Source of truth: Forex_Obsidian/Forex Bot/Backtest Plan - RSI 2 Hills.md
+symbol: XAUUSD
+timeframe: 30min          # input: 15min | 30min | 1h | ...
+
+indicators:
+  rsi_len: 14
+  atr_len: 14
+  sma_len: 50
+
+pattern:
+  ob: 70                  # short side; long side mirrors with os
+  os: 30
+  max_gap: 20             # bars between end of hill 1 and start of hill 2
+  reset: 50               # RSI closing through this between hills cancels the pattern
+  entry_buf: 2            # trigger when RSI closes <= ob - entry_buf (>= os + entry_buf for longs)
+  entry_window: 3         # bars after hill 2 ends to see the trigger
+
+sr:
+  enabled: true           # test on and off
+  pivot_k: 5
+  lookback: 200
+  tol_atr: 0.5
+  prev_day_levels: true
+  day_roll_utc_hour: 22
+
+sma_filter:
+  enabled: false          # definition pending
+
+exits:
+  rsi_exit: 40            # short exit; long exit = 100 - rsi_exit
+  min_tp_atr: 0.5
+  max_hold: 30            # bars
+
+stop:
+  rr_ratio: 0.5           # stop distance = 0.5 x distance to S/R target, when a target exists
+  sl_atr: 0.5             # otherwise: hill-2 extreme + sl_atr x ATR
+  min_sl_atr: 0.3
+  min_sl_spreads: 3
+
+costs:
+  slippage_ticks: 1
+  tick: 0.01
+  commission_per_lot: 0.0 # XM Ultra Low: confirm
+
+splits:
+  dev: ["2015-01-01", "2021-12-31"]
+  validation: ["2022-01-01", "2023-12-31"]
+  holdout: ["2024-01-01", "2026-12-31"]   # run ONCE
