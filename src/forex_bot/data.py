@@ -87,6 +87,12 @@ def _check(df: pd.DataFrame, year: int, name: str) -> None:
 # ---------------------------------------------------------------------------
 # Resampling
 # ---------------------------------------------------------------------------
+def trading_day(times: pd.DatetimeIndex, day_roll_hour: int = 22) -> pd.DatetimeIndex:
+    """The opening time of the trading day each time falls in: Monday 22:00 is the start of Tuesday's."""
+    roll = pd.Timedelta(hours=day_roll_hour)
+    return (times - roll).floor(DAY) + roll
+
+
 def resample(bars: pd.DataFrame, tf: str, day_roll_hour: int = 22) -> pd.DataFrame:
     """Combine bars into `tf` bars: '5min', '15min', '30min', '1h', '4h', '1D', ...
 
@@ -96,9 +102,9 @@ def resample(bars: pd.DataFrame, tf: str, day_roll_hour: int = 22) -> pd.DataFra
     step = pd.Timedelta(tf)
     if step < S10 or step > DAY or step % S10 or DAY % step:
         raise ValueError(f"{tf}: a timeframe must be a multiple of 10 s that divides a day evenly")
-    offset = pd.Timedelta(hours=day_roll_hour) if step == DAY else pd.Timedelta(0)
+    times = bar_times(bars)
     # One group per bar that has quotes, so empty periods never appear at all.
-    group = (bar_times(bars) - offset).floor(step) + offset
+    group = trading_day(times, day_roll_hour) if step == DAY else times.floor(step)
     return bars.groupby(group).agg(AGG).rename_axis("time_utc")
 
 

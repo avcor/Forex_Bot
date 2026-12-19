@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from forex_bot.indicators import atr, pivots, rma, rsi, sma
+from forex_bot.indicators import atr, pivots, prev_day_levels, rma, rsi, sma
 from no_lookahead import assert_no_lookahead
 
 
@@ -70,11 +70,17 @@ def test_sma():
 
 @pytest.mark.parametrize(
     "calculate",
-    [lambda b: rsi(b.close, 14), lambda b: atr(b, 14), lambda b: sma(b.close, 10), lambda b: pivots(b, 3)],
-    ids=["rsi", "atr", "sma", "pivots"],
+    [
+        lambda b: rsi(b.close, 14),
+        lambda b: atr(b, 14),
+        lambda b: sma(b.close, 10),
+        lambda b: pivots(b, 3),
+        prev_day_levels,
+    ],
+    ids=["rsi", "atr", "sma", "pivots", "prev_day_levels"],
 )
 def test_indicators_never_look_ahead(calculate):
-    assert_no_lookahead(calculate, make_bars(60))
+    assert_no_lookahead(calculate, make_bars(60, start="2024-01-10 12:00"))  # crosses 22:00
 
 
 def bars_with(highs: list[float], lows: list[float] | None = None) -> pd.DataFrame:
@@ -127,3 +133,57 @@ def test_swings_match_a_plain_loop(k):
         ]
         assert expected
         assert swings(df, name, k) == expected
+
+
+def bars_at(rows: dict[str, tuple[float, float]]) -> pd.DataFrame:
+    """Bars at the given times with the given (high, low)."""
+    df = pd.DataFrame(list(rows.values()), columns=["high", "low"], index=pd.DatetimeIndex(list(rows), tz="UTC"))
+    return df.assign(open=df.low, close=df.high)
+
+
+def test_levels_switch_to_the_finished_day_at_22_utc():
+    levels = prev_day_levels(
+        bars_at(
+            {
+                "2024-01-08 22:00": (10, 5),  # Tuesday's trading day starts
+                "2024-01-09 12:00": (12, 6),
+                "2024-01-09 21:30": (11, 4),  # its last bar
+                "2024-01-09 22:00": (20, 15),  # Wednesday's starts
+                "2024-01-10 21:30": (21, 14),
+                "2024-01-10 22:00": (30, 25),
+            }
+        )
+    )
+    assert levels.iloc[:3].isna().all(axis=None)
+    assert levels.iloc[3:].to_numpy().tolist() == [[12, 4], [12, 4], [21, 14]]
+
+
+def test_monday_uses_friday_and_holidays_are_skipped():
+    levels = prev_day_levels(
+        bars_at(
+            {
+                "2024-03-27 12:00": (9, 1),  # Wednesday
+                "2024-03-28 12:00": (12, 4),  # Thursday; Good Friday has no bars
+                "2024-03-31 22:00": (20, 15),  # Sunday evening, already Monday's trading day
+                "2024-04-01 12:00": (22, 13),
+                "2024-04-02 12:00": (30, 25),
+            }
+        )
+    )
+    assert levels.iloc[2:].to_numpy().tolist() == [[12, 4], [12, 4], [22, 13]]
+
+
+def test_day_levels_match_a_plain_loop():
+    rng = np.random.default_rng(0)
+    df = make_bars(48 * 10)
+    df = df[rng.random(len(df)) < 0.5]  # gaps
+    levels = prev_day_levels(df, day_roll_hour=22)
+    for t, row in levels.iterrows():
+        day_start = t.normalize() + pd.Timedelta(hours=22)
+        if day_start > t:
+            day_start -= pd.Timedelta(days=1)
+        previous = df[(df.index >= day_start - pd.Timedelta(days=1)) & (df.index < day_start)]
+        if previous.empty:
+            assert row.isna().all()
+        else:
+            assert row.tolist() == [previous.high.max(), previous.low.min()]

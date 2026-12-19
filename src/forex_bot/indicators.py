@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from forex_bot.data import bar_times
+from forex_bot.data import bar_times, trading_day
 
 
 def rma(x: pd.Series, length: int) -> pd.Series:
@@ -83,3 +83,14 @@ def pivots(df: pd.DataFrame, k: int = 5) -> pd.DataFrame:
         out[name] = df[name].shift(k).where(confirmed)
         out[f"{name}_time"] = times.shift(k).where(confirmed)
     return pd.DataFrame(out)
+
+
+def prev_day_levels(df: pd.DataFrame, day_roll_hour: int = 22) -> pd.DataFrame:
+    """The high and low of the last finished trading day, on every bar: columns prev_high and prev_low.
+
+    "Last finished" means the last day that had quotes, so Monday gets Friday's levels. The first
+    day has none. Bars must not run across the day roll; up to 1 hour they never do.
+    """
+    day = trading_day(bar_times(df), day_roll_hour)
+    days = df.groupby(day).agg(prev_high=("high", "max"), prev_low=("low", "min"))
+    return days.shift(1).reindex(day).set_axis(df.index)

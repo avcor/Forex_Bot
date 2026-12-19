@@ -28,7 +28,7 @@ bid = side(bars, "bid")  # plain open/high/low/close
 | Path | What it does |
 |---|---|
 | `src/forex_bot/data.py` | Load and check the yearly files, combine bars into any timeframe |
-| `src/forex_bot/indicators.py` | RSI, ATR and SMA, calculated the way TradingView does |
+| `src/forex_bot/indicators.py` | RSI, ATR and SMA; swing highs and lows; the previous day's high and low |
 | `configs/` | Strategy settings |
 | `scripts/` | Command-line tools, such as building the yearly files from ticks |
 | `tests/` | Tests, on made-up data |
