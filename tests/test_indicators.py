@@ -3,6 +3,18 @@ import pandas as pd
 import pytest
 
 from forex_bot.indicators import atr, rma, rsi, sma
+from no_lookahead import assert_no_lookahead
+
+
+def make_bars(n: int, start: str = "2024-01-10 00:00", seed: int = 0) -> pd.DataFrame:
+    """A random walk of 30-minute bars. Prices are rounded coarsely so that equal highs and lows happen."""
+    rng = np.random.default_rng(seed)
+    close = 2000 + np.cumsum(rng.normal(0, 1, n))
+    open_ = np.r_[2000, close[:-1]]
+    high = np.maximum(open_, close) + rng.random(n)
+    low = np.minimum(open_, close) - rng.random(n)
+    index = pd.date_range(start, periods=n, freq="30min", tz="UTC", name="time_utc")
+    return pd.DataFrame({"open": open_, "high": high, "low": low, "close": close}, index=index).round(0)
 
 
 def _naive_rsi(close: list[float], n: int) -> list[float]:
@@ -54,3 +66,12 @@ def test_sma():
     s = sma(pd.Series([1.0, 2, 3, 4]), 2)
     assert np.isnan(s.iloc[0])
     assert s.iloc[3] == 3.5
+
+
+@pytest.mark.parametrize(
+    "calculate",
+    [lambda b: rsi(b.close, 14), lambda b: atr(b, 14), lambda b: sma(b.close, 10)],
+    ids=["rsi", "atr", "sma"],
+)
+def test_indicators_never_look_ahead(calculate):
+    assert_no_lookahead(calculate, make_bars(60))
