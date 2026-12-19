@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Stops data, secrets and half-finished merges from being committed, then runs tool/check.sh.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin" # IDEs start hooks with a short PATH
+
+MAX_BYTES=1048576
+status=0
+say() {
+  printf '✗ pre-commit: %s\n' "$1" >&2
+  status=1
+}
+
+while IFS= read -r -d '' f; do
+  case "$f" in
+    tests/fixtures/*) ;;
+    *.csv | *.parquet | *.bi5) say "$f is market data; it stays outside git (small samples go in tests/fixtures/)" ;;
+  esac
+  case "$f" in
+    .env | *.env | *.pem | *.key) say "$f looks like a secret" ;;
+  esac
+  size=$(git cat-file -s ":$f")
+  [ "$size" -le "$MAX_BYTES" ] || say "$f is $((size / 1024)) KB; the limit is $((MAX_BYTES / 1024)) KB"
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+added=$(git diff --cached -U0 | grep '^+' || true)
+if grep -Eq '^\+(<<<<<<< |>>>>>>> )' <<<"$added"; then say "conflict markers are still in the change"; fi
+if grep -Eq -- '-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[0-9A-Za-z]{30,}|AKIA[0-9A-Z]{16}' <<<"$added"; then
+  say "the change contains what looks like a key or token"
+fi
+[ "$status" -eq 0 ] || exit 1
+
+tool/check.sh
