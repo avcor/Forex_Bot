@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from forex_bot.indicators import atr, rma, rsi, sma
+from forex_bot.indicators import atr, pivots, rma, rsi, sma
 from no_lookahead import assert_no_lookahead
 
 
@@ -70,8 +70,60 @@ def test_sma():
 
 @pytest.mark.parametrize(
     "calculate",
-    [lambda b: rsi(b.close, 14), lambda b: atr(b, 14), lambda b: sma(b.close, 10)],
-    ids=["rsi", "atr", "sma"],
+    [lambda b: rsi(b.close, 14), lambda b: atr(b, 14), lambda b: sma(b.close, 10), lambda b: pivots(b, 3)],
+    ids=["rsi", "atr", "sma", "pivots"],
 )
 def test_indicators_never_look_ahead(calculate):
     assert_no_lookahead(calculate, make_bars(60))
+
+
+def bars_with(highs: list[float], lows: list[float] | None = None) -> pd.DataFrame:
+    """30-minute bars from 00:00 with the given highs, and lows that make no swing unless given."""
+    df = make_bars(len(highs))
+    return df.assign(high=highs, low=lows or [0.0] * len(highs))
+
+
+def swings(df: pd.DataFrame, name: str, k: int) -> list[tuple[int, int, float]]:
+    """(bar that confirmed it, swing bar, price) for every swing found."""
+    found = pivots(df, k)[[name, f"{name}_time"]].dropna()
+    return [
+        (df.index.get_loc(confirmed), df.index.get_loc(swing), price) for confirmed, price, swing in found.itertuples()
+    ]
+
+
+def test_swing_high_is_stored_where_it_was_confirmed():
+    df = bars_with([1, 2, 5, 3, 1, 2, 4, 3, 2])
+    assert swings(df, "high", k=2) == [(4, 2, 5), (8, 6, 4)]
+    assert swings(df, "low", k=2) == []
+
+
+def test_swing_low_is_the_mirror():
+    lows = [9.0, 8, 5, 7, 9, 8, 6, 7, 8]
+    assert swings(bars_with([10] * 9, lows), "low", k=2) == [(4, 2, 5), (8, 6, 6)]
+
+
+def test_equal_highs_give_one_swing_at_the_first():
+    assert swings(bars_with([1, 2, 5, 5, 2, 1, 1]), "high", k=2) == [(4, 2, 5)]
+    assert swings(bars_with([1, 2, 5, 3, 5, 2, 1]), "high", k=2) == [(4, 2, 5)]
+
+
+def test_a_swing_needs_k_bars_on_each_side():
+    assert swings(bars_with([5, 2, 1, 1, 1]), "high", k=2) == []  # only bars after it
+    assert swings(bars_with([3, 5, 2, 1, 1]), "high", k=2) == []  # one bar before it
+    assert swings(bars_with([1, 2, 5, 3]), "high", k=2) == []  # not confirmed yet
+    with pytest.raises(ValueError, match="at least 1"):
+        pivots(make_bars(5), 0)
+
+
+@pytest.mark.parametrize("k", [1, 3, 5])
+def test_swings_match_a_plain_loop(k):
+    df = make_bars(400)
+    for name, sign in (("high", 1), ("low", -1)):
+        p = (sign * df[name]).tolist()
+        expected = [
+            (i + k, i, sign * p[i])
+            for i in range(k, len(p) - k)
+            if all(p[i] > x for x in p[i - k : i]) and all(p[i] >= x for x in p[i + 1 : i + k + 1])
+        ]
+        assert expected
+        assert swings(df, name, k) == expected

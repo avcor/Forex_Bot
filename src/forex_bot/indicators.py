@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from forex_bot.data import bar_times
+
 
 def rma(x: pd.Series, length: int) -> pd.Series:
     """Wilder's moving average, seeded with the SMA of the first `length` values (TradingView ta.rma)."""
@@ -55,3 +57,29 @@ def atr(df: pd.DataFrame, length: int = 14) -> pd.Series:
 
 def sma(x: pd.Series, length: int) -> pd.Series:
     return x.rolling(length, min_periods=length).mean()
+
+
+def pivots(df: pd.DataFrame, k: int = 5) -> pd.DataFrame:
+    """Swing highs and lows, each on the row of the bar that confirmed it.
+
+    A swing high is a high above the highs of the `k` bars on each side; a swing low is the mirror.
+    It is known only when the k-th bar after it closes, so that is the row it is stored on.
+    When neighbouring bars share the same high, the first one is the swing.
+
+    Columns, empty where the bar confirmed nothing:
+        high, low           : the swing's price
+        high_time, low_time : the open time of the swing bar itself, `k` bars earlier
+    """
+    if k < 1:
+        raise ValueError(f"k must be at least 1, not {k}")
+    times = pd.Series(bar_times(df), index=df.index)
+    out = {}
+    for name, sign in (("high", 1), ("low", -1)):
+        price = sign * df[name]  # a swing low is a swing high upside down
+        candidate = price.shift(k)
+        highest_after = price.rolling(k).max()
+        highest_before = highest_after.shift(k + 1)
+        confirmed = (candidate > highest_before) & (candidate >= highest_after)
+        out[name] = df[name].shift(k).where(confirmed)
+        out[f"{name}_time"] = times.shift(k).where(confirmed)
+    return pd.DataFrame(out)
