@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from forex-bot!")
+"""Research and backtesting of rule-based XAUUSD strategies."""

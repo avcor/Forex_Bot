@@ -1,7 +1,7 @@
 [project]
 name = "forex-bot"
 version = "0.1.0"
-description = "Add your description here"
+description = "XAUUSD strategy research: data, indicators, pattern detection and backtests"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -10,11 +10,7 @@ dependencies = [
     "pandas>=3.1.1",
     "pyarrow>=26.0.1",
     "pyyaml>=6.0.4",
-    "requests>=2.34.2",
 ]
-
-[project.scripts]
-forex-bot = "forex_bot:main"
 
 [build-system]
 requires = ["uv_build>=0.12.15,<0.13.0"]
@@ -22,5 +18,49 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "mypy>=2.5.0",
+    "pandas-stubs>=3.1.2.261202",
     "pytest>=9.2.0",
+    "ruff>=0.17.8",
+    "types-pyyaml>=6.0.12.20261217",
 ]
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F",  # style and real errors
+    "I",            # import order
+    "N",            # naming
+    "UP",           # current Python syntax
+    "B",            # likely bugs
+    "BLE",          # no blind `except Exception`
+    "C4", "SIM", "RET",  # simpler code
+    "DTZ",          # no timezone-less datetimes: every time is UTC
+    "T20",          # no print() in the package
+    "PD",           # pandas traps
+    "NPY",          # no legacy numpy random: randomness is seeded and passed in
+    "PTH",          # pathlib, not os.path
+    "PT",           # pytest style
+    "ARG", "ERA",   # no unused arguments, no commented-out code
+    "PGH", "RUF",   # ignores must name their rule and still be needed
+]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*" = ["T20"]  # command-line tools report by printing
+
+[tool.mypy]
+files = ["src", "scripts"]  # tests are run, not type-checked
+strict = true
+
+[[tool.mypy.overrides]]
+module = "pyarrow.*"  # ships no type information
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --strict-config"
+xfail_strict = true
+filterwarnings = ["error"]

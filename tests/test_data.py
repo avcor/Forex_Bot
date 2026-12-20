@@ -33,7 +33,7 @@ def write_year(folder, df, year, symbol="XAUUSD"):
 def naive_resample(df, seconds):
     """Plain loop over rows, to cross-check the vectorised version."""
     bars = {}
-    for t, r in zip(df.index, df.to_dict("records")):
+    for t, r in zip(df.index, df.to_dict("records"), strict=True):
         key = pd.Timestamp(int(t.timestamp()) // seconds * seconds, unit="s", tz="UTC")
         if key not in bars:
             bars[key] = dict(r)
@@ -48,19 +48,23 @@ def naive_resample(df, seconds):
     return pd.DataFrame.from_dict(bars, orient="index")[COLUMNS]
 
 
-@pytest.mark.parametrize("tf,seconds", [("5min", 300), ("15min", 900), ("30min", 1800), ("1h", 3600)])
+@pytest.mark.parametrize(("tf", "seconds"), [("5min", 300), ("15min", 900), ("30min", 1800), ("1h", 3600)])
 def test_resample_matches_plain_loop(tf, seconds):
     times = pd.date_range("2024-01-10 10:00", periods=3000, freq="10s", tz="UTC")
     s10 = make_s10(times[np.random.default_rng(1).random(3000) < 0.7])  # 30% of slots had no quote
     got = resample(s10, tf)
-    pd.testing.assert_frame_equal(got, naive_resample(s10, seconds), check_freq=False, check_names=False, check_index_type=False)
+    pd.testing.assert_frame_equal(
+        got, naive_resample(s10, seconds), check_freq=False, check_names=False, check_index_type=False
+    )
 
 
 def test_bar_holds_only_its_own_period():
     s10 = make_s10(["2024-01-10 10:29:50", "2024-01-10 10:30:00", "2024-01-10 10:59:50", "2024-01-10 11:00:00"])
     bar = resample(s10, "30min").loc["2024-01-10 10:30"]
-    assert bar.bid_open == s10.bid_open.iloc[1] and bar.ask_open == s10.ask_open.iloc[1]
-    assert bar.bid_close == s10.bid_close.iloc[2] and bar.spread_close == s10.spread_close.iloc[2]
+    assert bar.bid_open == s10.bid_open.iloc[1]
+    assert bar.ask_open == s10.ask_open.iloc[1]
+    assert bar.bid_close == s10.bid_close.iloc[2]
+    assert bar.spread_close == s10.spread_close.iloc[2]
 
 
 def test_empty_periods_have_no_bar():
@@ -104,7 +108,8 @@ def test_load_split_stays_inside_its_dates(tmp_path):
         "splits": {"dev": ["2021-01-01", "2021-12-31"], "validation": ["2022-01-01", "2022-12-31"]},
     }
     dev = load_split(cfg, "dev")
-    assert len(dev) == 2 and set(dev.index.year) == {2021}
+    assert len(dev) == 2
+    assert set(dev.index.year) == {2021}
     assert set(load_split(cfg, ["dev", "validation"], "1h").index.year) == {2021, 2022}
 
 
@@ -133,5 +138,12 @@ def test_side_gives_plain_ohlc():
     s10 = make_s10(["2024-01-10 10:00:00"])
     assert list(side(s10, "ask").columns) == ["open", "high", "low", "close"]
     assert side(s10, "ask").high.iloc[0] == s10.ask_high.iloc[0]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be 'bid' or 'ask'"):
         side(s10, "mid")
+
+
+def test_times_must_be_utc():
+    s10 = make_s10(["2024-01-10 10:00:00"])
+    for wrong in (s10.tz_localize(None), s10.tz_convert("Asia/Kolkata"), s10.reset_index(drop=True)):
+        with pytest.raises(ValueError, match="UTC"):
+            resample(wrong, "30min")
