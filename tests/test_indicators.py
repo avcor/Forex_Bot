@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -39,6 +41,18 @@ def test_rsi_matches_textbook_wilder():
     want = np.array(_naive_rsi(close, 14))
     assert np.isnan(got[:14]).all()
     np.testing.assert_allclose(got[14:], want[14:], rtol=1e-10)
+
+
+def test_rsi_matches_tradingview():
+    """The fixture holds real XAUUSD closes and the RSI that TradingView's own ta.rsi(close, 14) confirmed.
+
+    Checked on 2026-12-20 with a Pine Script: the 350 values after bar 250 agreed within 0.0000005, and so did
+    the earlier ones that could be compared. Don't regenerate the rsi column from our code: then this test would
+    only compare the code with itself.
+    """
+    bars = pd.read_csv(Path(__file__).parent / "fixtures" / "tradingview_rsi_xauusd_m30.csv")
+    assert bars["rsi"].notna().sum() == 586
+    np.testing.assert_allclose(rsi(bars["close"], 14), bars["rsi"], rtol=0, atol=1e-5)
 
 
 def test_rsi_extremes():
