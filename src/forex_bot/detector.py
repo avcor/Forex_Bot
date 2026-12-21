@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
+from forex_bot import indicators
 from forex_bot.data import bar_times, trading_day
 from forex_bot.indicators import pivots, prev_day_levels
 
@@ -199,3 +200,112 @@ def sr_filter(
     for column in ("sr_swing_time", "sr_confirmed"):
         found[column] = pd.to_datetime(found[column], utc=True).dt.as_unit(times.unit)
     return pd.concat([out, found.reindex(bars.index)], axis=1)
+
+
+def known_levels(
+    bars: pd.DataFrame, at: pd.DatetimeIndex, pivot_k: int = 5, lookback: int = 200, day_roll_hour: int = 22
+) -> pd.DataFrame:
+    """Every resistance and support known at the close of each bar in `at`, for checking S/R by eye.
+
+    Resistance is a swing high or the previous day's high; support is a swing low or the previous day's
+    low. A swing counts once confirmed by `pivot_k` bars on each side, if its bar is one of the last
+    `lookback` bars up to that bar. Unlike `sr_filter`, swings inside the hills are listed too.
+
+    One row per level, in the order of `at`, resistance before support, swings (in the order they were
+    known) before the previous day's:
+        at            : the bar it was known at
+        kind          : resistance or support
+        source        : swing or prev_day
+        price         : the level
+        swing_time    : the open time of the swing bar (empty for prev_day)
+        confirmed     : the open time of the bar from which the level was known
+    """
+    times = bar_times(bars)
+    rows_at = times.get_indexer(at)
+    if (rows_at < 0).any():
+        raise ValueError("every time in `at` must be one of the bars")
+    swings = pivots(bars, pivot_k)
+    previous = prev_day_levels(bars, day_roll_hour)
+    day = trading_day(times, day_roll_hour)
+    day_opened = pd.Series(times, index=times).groupby(day).transform("first").to_numpy()
+    kinds = (("resistance", "high"), ("support", "low"))
+    confirmed_on = {name: np.flatnonzero(swings[name].notna().to_numpy()) for _, name in kinds}
+
+    rows: list[tuple[Any, ...]] = []
+    for bar in rows_at.tolist():
+        for kind, name in kinds:
+            c = confirmed_on[name]
+            c = c[(c <= bar) & (c - pivot_k > bar - lookback)]
+            for confirmed in c.tolist():
+                price = swings[name].iloc[confirmed]
+                rows.append((times[bar], kind, "swing", price, times[confirmed - pivot_k], times[confirmed]))
+            price = previous[f"prev_{name}"].iloc[bar]
+            if not np.isnan(price):
+                rows.append((times[bar], kind, "prev_day", price, pd.NaT, day_opened[bar]))
+    columns = ["at", "kind", "source", "price", "swing_time", "confirmed"]
+    out = pd.DataFrame(rows, columns=columns).astype({"kind": str, "source": str, "price": float})
+    for column in ("at", "swing_time", "confirmed"):
+        out[column] = pd.to_datetime(out[column], utc=True).dt.as_unit(times.unit)
+    return out
+
+
+def setup_record(bars: pd.DataFrame, cfg: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The annotation record of every setup on both sides, from bid bars and the strategy config.
+
+    RSI and ATR are calculated here, on all of `bars`, never on a window around a setup.
+
+    setups: one row per setup, in the order they were known, shorts before longs on the same bar:
+        setup_id         : side and the time it was known, e.g. short-2024-01-10T03:30
+        side, outcome    : as `two_hill_setups` and `sr_filter` give them
+        known_at         : the bar where the outcome was known; a chart of the setup ends here
+        trigger          : the bar whose RSI close gave the entry signal (signal and sr only)
+        hill1_*, hill2_* : the two hills, as `hills` gives them
+        sr_*             : the S/R level the signal was near, as `sr_filter` gives it
+    levels: every resistance and support known at each setup's known_at, as `known_levels` gives them,
+        with the setup_id in place of `at`
+    """
+    pattern, sr = cfg["pattern"], cfg["sr"]
+    rsi = indicators.rsi(bars["close"], cfg["indicators"]["rsi_len"])
+    atr = indicators.atr(bars, cfg["indicators"]["atr_len"])
+    per_side = []
+    for side in ("short", "long"):
+        found = two_hill_setups(
+            bars,
+            rsi,
+            side,
+            ob=pattern["ob"],
+            os=pattern["os"],
+            max_gap=pattern["max_gap"],
+            reset=pattern["reset"],
+            entry_buf=pattern["entry_buf"],
+            entry_window=pattern["entry_window"],
+        )
+        found = sr_filter(
+            bars,
+            found,
+            atr,
+            side,
+            enabled=sr["enabled"],
+            pivot_k=sr["pivot_k"],
+            lookback=sr["lookback"],
+            tol_atr=sr["tol_atr"],
+            prev_day=sr["prev_day_levels"],
+            day_roll_hour=sr["day_roll_utc_hour"],
+        )
+        found = found.dropna(subset=["outcome"]).rename_axis("known_at").reset_index()
+        found.insert(0, "side", side)
+        per_side.append(found)
+    setups = pd.concat(per_side, ignore_index=True)
+    setups["side"] = setups["side"].astype(str)
+    # stable, so on a bar where both sides settle (RSI would need to jump from one side to the other) shorts stay first
+    setups = setups.sort_values("known_at", kind="stable", ignore_index=True)
+    setups.insert(0, "setup_id", setups["side"] + "-" + setups["known_at"].dt.strftime("%Y-%m-%dT%H:%M"))
+    setups["trigger"] = setups["known_at"].where(setups["outcome"].isin(["signal", "sr"]))
+    first = ["setup_id", "side", "outcome", "known_at", "trigger"]
+    setups = setups[first + [c for c in setups.columns if c not in first]]
+
+    at = pd.DatetimeIndex(setups["known_at"].unique())
+    levels = known_levels(bars, at, sr["pivot_k"], sr["lookback"], sr["day_roll_utc_hour"])
+    # a bar where both sides settled gives both setups the same levels
+    levels = setups[["setup_id", "known_at"]].merge(levels, left_on="known_at", right_on="at")
+    return setups, levels.drop(columns=["known_at", "at"])
