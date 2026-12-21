@@ -1,8 +1,10 @@
+from itertools import pairwise
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from forex_bot.detector import hills
+from forex_bot.detector import hills, two_hill_signals
 from no_lookahead import assert_no_lookahead
 
 NAN = float("nan")
@@ -120,3 +122,128 @@ def test_wrong_input_stops():
         hills(bars, r, "up")
     with pytest.raises(ValueError, match="same bars"):
         hills(bars, r.iloc[1:], "short")
+
+
+def signals(short_rsi: list[float], side: str, **params) -> list[tuple[int, int, int, int, int]]:
+    """(signal bar, hill 1 first and last bar, hill 2 first and last bar) for every signal.
+
+    The values are written for a short; a long gets them mirrored (100 - RSI), so one table tests both sides.
+    """
+    bars, r = bars_with(short_rsi if side == "short" else [100 - x for x in short_rsi])
+    out = two_hill_signals(bars, r, side, **params)
+    assert out.notna().all(axis=1).eq(out.notna().any(axis=1)).all(), "a row is either a whole signal or empty"
+    pos = bars.index.get_loc
+    return [
+        (pos(t), pos(s.hill1_start), pos(s.hill1_end), pos(s.hill2_start), pos(s.hill2_end))
+        for t, s in out.dropna().iterrows()
+    ]
+
+
+SIDES = pytest.mark.parametrize("side", ["short", "long"])
+
+
+@SIDES
+def test_signal_carries_both_hills(side):
+    short_rsi = [60, 75, 65, 60, 72, 74, 66, 60]
+    bars, r = bars_with(short_rsi if side == "short" else [100 - x for x in short_rsi])
+    out = two_hill_signals(bars, r, side).dropna()
+    t = bars.index
+    peak = {"short": (75, 74, 2010), "long": (25, 26, 1990)}[side]
+    expected = pd.DataFrame(
+        {
+            "hill1_start": [t[1]],
+            "hill1_end": [t[1]],
+            "hill1_peak_rsi": [float(peak[0])],
+            "hill1_peak_price": [float(peak[2])],
+            "hill2_start": [t[4]],
+            "hill2_end": [t[5]],
+            "hill2_peak_rsi": [float(peak[1])],
+            "hill2_peak_price": [float(peak[2])],
+        },
+        index=t[[6]],
+    )
+    pd.testing.assert_frame_equal(out, expected, check_freq=False)
+
+
+@SIDES
+def test_hill_2_starts_at_most_max_gap_bars_after_the_bar_that_ended_hill_1(side):
+    assert signals([75, 60, 60, 60, 75, 60], side, max_gap=3) == [(5, 0, 0, 4, 4)]  # 3 bars between
+    assert signals([75, 60, 60, 60, 60, 75, 60], side, max_gap=3) == []  # 4 bars between
+    assert signals([75] + [60] * 20 + [75, 60], side) == [(22, 0, 0, 21, 21)]  # the default 20
+    assert signals([75] + [60] * 21 + [75, 60], side) == []
+
+
+@SIDES
+def test_a_close_below_reset_between_the_hills_cancels(side):
+    assert signals([75, 55, 49, 55, 75, 60], side) == []
+    assert signals([75, 49, 75, 60], side) == []  # the bar that ended hill 1 is between them too
+    assert signals([75, 55, 50, 55, 75, 60], side) == [(5, 0, 0, 4, 4)]  # exactly at reset is fine
+
+
+@SIDES
+def test_signal_is_the_first_close_at_or_below_ob_minus_entry_buf(side):
+    assert signals([75, 60, 75, 68], side) == [(3, 0, 0, 2, 2)]  # the bar that ends hill 2 can be the signal
+    assert signals([75, 60, 75, 69, 68.5, 68, 60], side) == [(5, 0, 0, 2, 2)]
+    assert signals([75, 60, 75, 69, 60], side, entry_buf=10) == [(4, 0, 0, 2, 2)]
+
+
+@SIDES
+def test_signal_comes_at_most_entry_window_bars_after_the_bar_that_ended_hill_2(side):
+    assert signals([75, 60, 75, 69, 69, 69, 68], side) == [(6, 0, 0, 2, 2)]
+    assert signals([75, 60, 75, 69, 69, 69, 69, 68], side) == []
+    assert signals([75, 60, 75, 69, 68], side, entry_window=0) == []
+
+
+@SIDES
+def test_a_third_hill_pairs_with_hill_2(side):
+    assert signals([75, 60, 75, 60, 75, 60], side) == [(3, 0, 0, 2, 2), (5, 2, 2, 4, 4)]
+    # hill 3 starts before hills 1+2 gave a signal, so the signal belongs to hills 2+3
+    assert signals([75, 60, 75, 69, 75, 66], side) == [(5, 2, 2, 4, 4)]
+
+
+@SIDES
+def test_no_signal_until_the_signal_bar_has_closed(side):
+    assert signals([75, 60, 75], side) == []  # hill 2 still running
+    assert signals([75, 60, 75, 69, 69], side) == []  # window still open
+
+
+def plain_signals(rsi_values: list[float], side: str) -> list[tuple[int, int, int, int, int]]:
+    """The plan's rules with the default numbers, read bar by bar. A long is mirrored into a short first."""
+    x = rsi_values if side == "short" else [100 - v for v in rsi_values]
+    runs, first = [], None
+    for i, v in enumerate(x):
+        if v > 70 and first is None:
+            first = i
+        elif not v > 70 and first is not None:
+            runs.append((first, i - 1))
+            first = None
+    out = []
+    for (first1, last1), (first2, last2) in pairwise(runs):
+        if first2 - (last1 + 1) > 20 or any(v < 50 for v in x[last1 + 1 : first2]):
+            continue
+        for t in range(last2 + 1, min(last2 + 5, len(x))):
+            if x[t] > 70:
+                break
+            if x[t] <= 68:
+                out.append((t, first1, last1, first2, last2))
+                break
+    return out
+
+
+@SIDES
+def test_signals_match_a_plain_loop(side):
+    bars, r = random_rsi_and_bars(2000, seed=3)
+    expected = plain_signals(r.tolist(), side)
+    assert len(expected) > 10
+    got = two_hill_signals(bars, r, side).dropna()
+    pos = bars.index.get_loc
+    assert [
+        (pos(t), pos(s.hill1_start), pos(s.hill1_end), pos(s.hill2_start), pos(s.hill2_end)) for t, s in got.iterrows()
+    ] == expected
+
+
+@SIDES
+def test_signals_never_look_ahead(side):
+    bars, r = random_rsi_and_bars(150, seed=9)
+    assert two_hill_signals(bars, r, side).notna().any(axis=1).sum() >= 2
+    assert_no_lookahead(lambda b: two_hill_signals(b, r.loc[b.index], side), bars)
