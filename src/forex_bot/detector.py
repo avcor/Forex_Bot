@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 
-from forex_bot.data import bar_times
+from forex_bot.data import bar_times, trading_day
+from forex_bot.indicators import pivots, prev_day_levels
 
 Side = Literal["short", "long"]
 
@@ -117,3 +119,83 @@ def two_hill_setups(
     if not setups.index.is_unique:
         raise AssertionError("two hill pairs settled on the same bar")
     return setups.reindex(bars.index)
+
+
+def sr_filter(
+    bars: pd.DataFrame,
+    setups: pd.DataFrame,
+    atr: pd.Series,
+    side: Side,
+    enabled: bool = True,
+    pivot_k: int = 5,
+    lookback: int = 200,
+    tol_atr: float = 0.5,
+    prev_day: bool = True,
+    day_roll_hour: int = 22,
+) -> pd.DataFrame:
+    """The setups from `two_hill_setups`, with the resistance level each signal was near (support for a long).
+
+    Only signals are checked, on the signal bar, using what was known when it closed. Hill 2's high (low
+    for a long) must be within `tol_atr` x the signal bar's ATR of a level, above or below it. A level is:
+        swing     : a swing high (low) from `pivots`, confirmed by `pivot_k` bars on each side by the signal
+                    bar. Its bar must be one of the last `lookback` bars up to the signal bar, and before
+                    hill 2 started, so hill 2's own top never counts
+        prev_day  : the high (low) of the last finished trading day, if `prev_day`; days roll at
+                    `day_roll_hour` UTC. Used even when hill 2 made it
+    The nearest level is kept; on a tie, the earliest swing, then the previous day. With the filter
+    `enabled`, a signal with no level near enough becomes outcome `sr`. Switched off, every signal stays
+    a signal, and the level is still recorded where there is one.
+
+    Columns added, empty where no level was kept:
+        sr_price      : the level
+        sr_source     : swing or prev_day
+        sr_swing_time : the open time of the swing bar (empty for prev_day)
+        sr_confirmed  : the open time of the bar from which the level was known: the bar that confirmed
+                        the swing, or the first bar of the signal bar's trading day
+    """
+    if side not in ("short", "long"):
+        raise ValueError(f"side must be 'short' or 'long', not {side!r}")
+    if not (atr.index.equals(bars.index) and setups.index.equals(bars.index)):
+        raise ValueError("setups and atr must be on the same bars, in the same order")
+    times = bar_times(bars)
+    extreme = "high" if side == "short" else "low"
+    swing_price = pivots(bars, pivot_k)[extreme].to_numpy()
+    confirmed_on = np.flatnonzero(~np.isnan(swing_price))
+    swing_bar = confirmed_on - pivot_k
+    swing_price = swing_price[confirmed_on]
+    prev_price = prev_day_levels(bars, day_roll_hour)[f"prev_{extreme}"].to_numpy()
+    day = trading_day(times, day_roll_hour)
+    day_opened = pd.Series(times, index=times).groupby(day).transform("first").to_numpy()
+    atr_now = atr.to_numpy(float)
+
+    out = setups.copy()
+    is_signal = (out["outcome"] == "signal").fillna(False).to_numpy(bool)
+    signal_bars = np.flatnonzero(is_signal)
+    hill2_first = bars.index.get_indexer(pd.Index(out["hill2_start"].iloc[signal_bars]))
+    hill2_top = out["hill2_peak_price"].to_numpy(float)
+    kept: dict[int, tuple[float, str, pd.Timestamp, pd.Timestamp]] = {}
+    rejected = []
+    for bar, first in zip(signal_bars.tolist(), hill2_first.tolist(), strict=True):
+        usable = (confirmed_on <= bar) & (swing_bar > bar - lookback) & (swing_bar < first)
+        levels = [
+            (price, "swing", times[s], times[c])
+            for price, s, c in zip(swing_price[usable], swing_bar[usable], confirmed_on[usable], strict=True)
+        ]
+        if prev_day and not np.isnan(prev_price[bar]):
+            levels.append((prev_price[bar], "prev_day", pd.NaT, day_opened[bar]))
+        tolerance = tol_atr * atr_now[bar]  # no ATR yet: nothing is near
+        near = [level for level in levels if abs(hill2_top[bar] - level[0]) <= tolerance]
+        if near:
+            kept[bar] = min(near, key=lambda level: abs(hill2_top[bar] - level[0]))
+        elif enabled:
+            rejected.append(bar)
+    out.loc[bars.index[rejected], "outcome"] = "sr"
+
+    rows = list(kept)
+    at = bars.index[rows]
+    columns = ["sr_price", "sr_source", "sr_swing_time", "sr_confirmed"]
+    found = pd.DataFrame([kept[bar] for bar in rows], index=at, columns=columns)
+    found = found.astype({"sr_price": float, "sr_source": str})
+    for column in ("sr_swing_time", "sr_confirmed"):
+        found[column] = pd.to_datetime(found[column], utc=True).dt.as_unit(times.unit)
+    return pd.concat([out, found.reindex(bars.index)], axis=1)
