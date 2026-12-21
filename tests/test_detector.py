@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from forex_bot.detector import hills, two_hill_signals
+from forex_bot.detector import hills, two_hill_setups
 from no_lookahead import assert_no_lookahead
 
 NAN = float("nan")
@@ -124,33 +124,41 @@ def test_wrong_input_stops():
         hills(bars, r.iloc[1:], "short")
 
 
-def signals(short_rsi: list[float], side: str, **params) -> list[tuple[int, int, int, int, int]]:
-    """(signal bar, hill 1 first and last bar, hill 2 first and last bar) for every signal.
+Setup = tuple[str, int, int, int, int, int]
+
+
+def as_tuples(bars: pd.DataFrame, out: pd.DataFrame) -> list[Setup]:
+    """(outcome, bar where it was known, hill 1 first and last bar, hill 2 first and last bar) for every setup."""
+    assert out.notna().all(axis=1).eq(out.notna().any(axis=1)).all(), "a row is either a whole setup or empty"
+    pos = bars.index.get_loc
+    return [
+        (s.outcome, pos(t), pos(s.hill1_start), pos(s.hill1_end), pos(s.hill2_start), pos(s.hill2_end))
+        for t, s in out.dropna().iterrows()
+    ]
+
+
+def setups(short_rsi: list[float], side: str, **params) -> list[Setup]:
+    """The setups found in made-up RSI values.
 
     The values are written for a short; a long gets them mirrored (100 - RSI), so one table tests both sides.
     """
     bars, r = bars_with(short_rsi if side == "short" else [100 - x for x in short_rsi])
-    out = two_hill_signals(bars, r, side, **params)
-    assert out.notna().all(axis=1).eq(out.notna().any(axis=1)).all(), "a row is either a whole signal or empty"
-    pos = bars.index.get_loc
-    return [
-        (pos(t), pos(s.hill1_start), pos(s.hill1_end), pos(s.hill2_start), pos(s.hill2_end))
-        for t, s in out.dropna().iterrows()
-    ]
+    return as_tuples(bars, two_hill_setups(bars, r, side, **params))
 
 
 SIDES = pytest.mark.parametrize("side", ["short", "long"])
 
 
 @SIDES
-def test_signal_carries_both_hills(side):
+def test_setup_carries_both_hills(side):
     short_rsi = [60, 75, 65, 60, 72, 74, 66, 60]
     bars, r = bars_with(short_rsi if side == "short" else [100 - x for x in short_rsi])
-    out = two_hill_signals(bars, r, side).dropna()
+    out = two_hill_setups(bars, r, side).dropna()
     t = bars.index
     peak = {"short": (75, 74, 2010), "long": (25, 26, 1990)}[side]
     expected = pd.DataFrame(
         {
+            "outcome": ["signal"],
             "hill1_start": [t[1]],
             "hill1_end": [t[1]],
             "hill1_peak_rsi": [float(peak[0])],
@@ -167,47 +175,50 @@ def test_signal_carries_both_hills(side):
 
 @SIDES
 def test_hill_2_starts_at_most_max_gap_bars_after_the_bar_that_ended_hill_1(side):
-    assert signals([75, 60, 60, 60, 75, 60], side, max_gap=3) == [(5, 0, 0, 4, 4)]  # 3 bars between
-    assert signals([75, 60, 60, 60, 60, 75, 60], side, max_gap=3) == []  # 4 bars between
-    assert signals([75] + [60] * 20 + [75, 60], side) == [(22, 0, 0, 21, 21)]  # the default 20
-    assert signals([75] + [60] * 21 + [75, 60], side) == []
+    assert setups([75, 60, 60, 60, 75, 60], side, max_gap=3) == [("signal", 5, 0, 0, 4, 4)]  # 3 bars between
+    assert setups([75, 60, 60, 60, 60, 75, 60], side, max_gap=3) == [("max_gap", 6, 0, 0, 5, 5)]  # 4 bars between
+    assert setups([75] + [60] * 20 + [75, 60], side) == [("signal", 22, 0, 0, 21, 21)]  # the default 20
+    assert setups([75] + [60] * 21 + [75, 60], side) == [("max_gap", 23, 0, 0, 22, 22)]
+    assert setups([75] + [40] * 21 + [75, 60], side) == [("max_gap", 23, 0, 0, 22, 22)]  # max_gap is checked first
 
 
 @SIDES
 def test_a_close_below_reset_between_the_hills_cancels(side):
-    assert signals([75, 55, 49, 55, 75, 60], side) == []
-    assert signals([75, 49, 75, 60], side) == []  # the bar that ended hill 1 is between them too
-    assert signals([75, 55, 50, 55, 75, 60], side) == [(5, 0, 0, 4, 4)]  # exactly at reset is fine
+    assert setups([75, 55, 49, 55, 75, 60], side) == [("reset", 5, 0, 0, 4, 4)]
+    assert setups([75, 49, 75, 60], side) == [("reset", 3, 0, 0, 2, 2)]  # the bar that ended hill 1 is between too
+    assert setups([75, 55, 50, 55, 75, 60], side) == [("signal", 5, 0, 0, 4, 4)]  # exactly at reset is fine
 
 
 @SIDES
 def test_signal_is_the_first_close_at_or_below_ob_minus_entry_buf(side):
-    assert signals([75, 60, 75, 68], side) == [(3, 0, 0, 2, 2)]  # the bar that ends hill 2 can be the signal
-    assert signals([75, 60, 75, 69, 68.5, 68, 60], side) == [(5, 0, 0, 2, 2)]
-    assert signals([75, 60, 75, 69, 60], side, entry_buf=10) == [(4, 0, 0, 2, 2)]
+    assert setups([75, 60, 75, 68], side) == [("signal", 3, 0, 0, 2, 2)]  # the bar that ends hill 2 can signal
+    assert setups([75, 60, 75, 69, 68.5, 68, 60], side) == [("signal", 5, 0, 0, 2, 2)]
+    assert setups([75, 60, 75, 69, 60], side, entry_buf=10) == [("signal", 4, 0, 0, 2, 2)]
 
 
 @SIDES
 def test_signal_comes_at_most_entry_window_bars_after_the_bar_that_ended_hill_2(side):
-    assert signals([75, 60, 75, 69, 69, 69, 68], side) == [(6, 0, 0, 2, 2)]
-    assert signals([75, 60, 75, 69, 69, 69, 69, 68], side) == []
-    assert signals([75, 60, 75, 69, 68], side, entry_window=0) == []
+    assert setups([75, 60, 75, 69, 69, 69, 68], side) == [("signal", 6, 0, 0, 2, 2)]
+    assert setups([75, 60, 75, 69, 69, 69, 69, 68], side) == [("entry_window", 6, 0, 0, 2, 2)]
+    assert setups([75, 60, 75, 69, 68], side, entry_window=0) == [("entry_window", 3, 0, 0, 2, 2)]
 
 
 @SIDES
 def test_a_third_hill_pairs_with_hill_2(side):
-    assert signals([75, 60, 75, 60, 75, 60], side) == [(3, 0, 0, 2, 2), (5, 2, 2, 4, 4)]
+    assert setups([75, 60, 75, 60, 75, 60], side) == [("signal", 3, 0, 0, 2, 2), ("signal", 5, 2, 2, 4, 4)]
     # hill 3 starts before hills 1+2 gave a signal, so the signal belongs to hills 2+3
-    assert signals([75, 60, 75, 69, 75, 66], side) == [(5, 2, 2, 4, 4)]
+    assert setups([75, 60, 75, 69, 75, 66], side) == [("third_hill", 4, 0, 0, 2, 2), ("signal", 5, 2, 2, 4, 4)]
 
 
 @SIDES
-def test_no_signal_until_the_signal_bar_has_closed(side):
-    assert signals([75, 60, 75], side) == []  # hill 2 still running
-    assert signals([75, 60, 75, 69, 69], side) == []  # window still open
+def test_nothing_is_reported_before_the_outcome_is_known(side):
+    assert setups([75, 60, 75], side) == []  # hill 2 still running
+    assert setups([75] + [60] * 21 + [75], side) == []  # too far apart, but hill 2 hasn't ended
+    assert setups([75, 49, 75], side) == []  # reset, but hill 2 hasn't ended
+    assert setups([75, 60, 75, 69, 69], side) == []  # window still open
 
 
-def plain_signals(rsi_values: list[float], side: str) -> list[tuple[int, int, int, int, int]]:
+def plain_setups(rsi_values: list[float], side: str) -> list[Setup]:
     """The plan's rules with the default numbers, read bar by bar. A long is mirrored into a short first."""
     x = rsi_values if side == "short" else [100 - v for v in rsi_values]
     runs, first = [], None
@@ -219,31 +230,80 @@ def plain_signals(rsi_values: list[float], side: str) -> list[tuple[int, int, in
             first = None
     out = []
     for (first1, last1), (first2, last2) in pairwise(runs):
-        if first2 - (last1 + 1) > 20 or any(v < 50 for v in x[last1 + 1 : first2]):
+        hills_at = (first1, last1, first2, last2)
+        if first2 - (last1 + 1) > 20:
+            out.append(("max_gap", last2 + 1, *hills_at))
             continue
-        for t in range(last2 + 1, min(last2 + 5, len(x))):
+        if any(v < 50 for v in x[last1 + 1 : first2]):
+            out.append(("reset", last2 + 1, *hills_at))
+            continue
+        for t in range(last2 + 1, last2 + 5):
+            if t >= len(x):
+                break
             if x[t] > 70:
+                out.append(("third_hill", t, *hills_at))
                 break
             if x[t] <= 68:
-                out.append((t, first1, last1, first2, last2))
+                out.append(("signal", t, *hills_at))
                 break
-    return out
+        else:
+            out.append(("entry_window", last2 + 4, *hills_at))
+    return sorted(out, key=lambda setup: setup[1])
+
+
+# RSI levels for a random walk: a few just inside 68-70 and 30-32, so RSI can linger there and miss the window
+RSI_LEVELS = [
+    20,
+    25,
+    29,
+    30,
+    30.5,
+    31,
+    31.5,
+    32,
+    35,
+    40,
+    45,
+    49,
+    50,
+    51,
+    55,
+    60,
+    65,
+    68,
+    68.5,
+    69,
+    69.5,
+    70,
+    71,
+    75,
+    80,
+]
+
+
+def random_setups_data(n: int, seed: int) -> tuple[pd.DataFrame, pd.Series]:
+    """RSI that steps up to 4 levels at a time through RSI_LEVELS, so every kind of setup outcome happens."""
+    rng = np.random.default_rng(seed)
+    level = np.zeros(n, dtype=int)
+    level[0] = len(RSI_LEVELS) // 2
+    for i in range(1, n):
+        level[i] = np.clip(level[i - 1] + rng.integers(-4, 5), 0, len(RSI_LEVELS) - 1)
+    rsi_values = np.array(RSI_LEVELS)[level]
+    rsi_values[:14] = NAN  # the RSI warm-up
+    highs = (2000 + rng.normal(0, 5, n)).round()
+    return bars_with(list(rsi_values), highs=list(highs), lows=list(highs - 10))
 
 
 @SIDES
-def test_signals_match_a_plain_loop(side):
-    bars, r = random_rsi_and_bars(2000, seed=3)
-    expected = plain_signals(r.tolist(), side)
-    assert len(expected) > 10
-    got = two_hill_signals(bars, r, side).dropna()
-    pos = bars.index.get_loc
-    assert [
-        (pos(t), pos(s.hill1_start), pos(s.hill1_end), pos(s.hill2_start), pos(s.hill2_end)) for t, s in got.iterrows()
-    ] == expected
+def test_setups_match_a_plain_loop(side):
+    bars, r = random_setups_data(3000, seed=2)
+    expected = plain_setups(r.tolist(), side)
+    assert {setup[0] for setup in expected} == {"signal", "max_gap", "reset", "third_hill", "entry_window"}
+    assert as_tuples(bars, two_hill_setups(bars, r, side)) == expected
 
 
 @SIDES
-def test_signals_never_look_ahead(side):
-    bars, r = random_rsi_and_bars(150, seed=9)
-    assert two_hill_signals(bars, r, side).notna().any(axis=1).sum() >= 2
-    assert_no_lookahead(lambda b: two_hill_signals(b, r.loc[b.index], side), bars)
+def test_setups_never_look_ahead(side):
+    bars, r = random_setups_data(250, seed=53)
+    assert two_hill_setups(bars, r, side)["outcome"].nunique() == 5
+    assert_no_lookahead(lambda b: two_hill_setups(b, r.loc[b.index], side), bars)

@@ -45,7 +45,7 @@ def hills(bars: pd.DataFrame, rsi: pd.Series, side: Side, ob: float = 70, os: fl
     return per_hill.reindex(hill_number.shift().where(ended)).set_axis(bars.index)
 
 
-def two_hill_signals(
+def two_hill_setups(
     bars: pd.DataFrame,
     rsi: pd.Series,
     side: Side,
@@ -56,19 +56,24 @@ def two_hill_signals(
     entry_buf: float = 2,
     entry_window: int = 3,
 ) -> pd.DataFrame:
-    """Every entry signal from two RSI hills, each on the row of the signal bar. The trade opens on the next bar.
+    """Every pair of hills in a row, with its outcome, each on the row of the bar where the outcome is known.
 
-    A hill ends on the first bar that closes back at or through the level. Hill 2 must start at most
-    `max_gap` bars after the bar that ended hill 1, so at most `max_gap` bars lie between them, and none
-    of those may close below `reset` (above 100 - `reset` for a long). Each hill pairs with the one
-    before it, so a third hill makes a pattern with hill 2.
+    A hill ends on the first bar that closes back at or through the level. Each hill pairs with the one
+    before it, so a third hill makes a pattern with hill 2. The outcome is the first of these that applies:
+        max_gap      : hill 2 started more than `max_gap` bars after the bar that ended hill 1, so more than
+                       `max_gap` bars lie between them. Known when hill 2 ends
+        reset        : a bar between the hills closed below `reset` (above 100 - `reset` for a long).
+                       Known when hill 2 ends
+        signal       : the first close with RSI at or below `ob - entry_buf` (at or above `os + entry_buf`
+                       for a long), from the bar that ended hill 2 to `entry_window` bars after it. Known at
+                       that close; the trade opens on the next bar
+        third_hill   : RSI went back through the level before a signal, starting a hill that pairs with
+                       hill 2 instead. Known when that hill starts
+        entry_window : the window passed with no signal. Known at the close of its last bar
+    A pair whose outcome isn't known by the last bar is not reported.
 
-    The signal is the first close with RSI at or below `ob - entry_buf` (at or above `os + entry_buf` for
-    a long), from the bar that ended hill 2 to `entry_window` bars after it. If RSI goes back through
-    the level first, that is a new hill, and the signal belongs to it and hill 2.
-
-    Columns, empty where the bar gave no signal: hill1_start, hill1_end, hill1_peak_rsi, hill1_peak_price
-    and the same for hill2, as `hills` describes them.
+    Columns, empty where the bar settled no pair: outcome, then hill1_start, hill1_end, hill1_peak_rsi,
+    hill1_peak_price and the same for hill2, as `hills` describes them.
     """
     found = hills(bars, rsi, side, ob, os).dropna()
     first_bar = bars.index.get_indexer(pd.Index(found["start"]))
@@ -80,20 +85,35 @@ def two_hill_signals(
     )
     flipped_rsi = sign * rsi.to_numpy(float)
 
-    signal_bars, hill2_rows = [], []
+    known_on, hill2_rows, outcomes = [], [], []
     for i in range(1, len(found)):
         between = flipped_rsi[ended_on[i - 1] : first_bar[i]]
-        if first_bar[i] - ended_on[i - 1] > max_gap or (between < reset_level).any():
-            continue
-        for bar in range(ended_on[i], min(ended_on[i] + entry_window + 1, len(bars))):
-            if flipped_rsi[bar] > level:
-                break
-            if flipped_rsi[bar] <= trigger:
-                signal_bars.append(bar)
-                hill2_rows.append(i)
-                break
+        if first_bar[i] - ended_on[i - 1] > max_gap:
+            outcome, bar = "max_gap", ended_on[i]
+        elif (between < reset_level).any():
+            outcome, bar = "reset", ended_on[i]
+        else:
+            window_end = ended_on[i] + entry_window
+            outcome, bar = "entry_window", window_end
+            for bar_in_window in range(ended_on[i], min(window_end + 1, len(bars))):
+                if flipped_rsi[bar_in_window] > level:
+                    outcome, bar = "third_hill", bar_in_window
+                    break
+                if flipped_rsi[bar_in_window] <= trigger:
+                    outcome, bar = "signal", bar_in_window
+                    break
+            if bar >= len(bars):
+                continue  # the window is still open
+        known_on.append(bar)
+        hill2_rows.append(i)
+        outcomes.append(outcome)
 
-    at = bars.index[signal_bars]
+    at = bars.index[known_on]
+    outcome_column = pd.Series(outcomes, index=at, dtype=str, name="outcome")
     hill1 = found.iloc[[i - 1 for i in hill2_rows]].add_prefix("hill1_").set_axis(at)
     hill2 = found.iloc[hill2_rows].add_prefix("hill2_").set_axis(at)
-    return pd.concat([hill1, hill2], axis=1).reindex(bars.index)
+    setups = pd.concat([outcome_column, hill1, hill2], axis=1)
+    # every pair settles on a different bar (a later pair's hill 2 ends after an earlier pair settles)
+    if not setups.index.is_unique:
+        raise AssertionError("two hill pairs settled on the same bar")
+    return setups.reindex(bars.index)
