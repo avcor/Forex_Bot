@@ -22,6 +22,11 @@ def level_bars() -> pd.DataFrame:
     return pd.DataFrame({"open": 2000.0, "high": HIGHS, "low": LOWS, "close": 2000.0}, index=TIMES, dtype=float)
 
 
+def levels_at(rows: list[int], hill2_start: int = 7, atr_value: float = 1.0, **params) -> pd.DataFrame:
+    average_range = pd.Series(atr_value, index=TIMES)
+    return known_levels(level_bars(), TIMES[rows], TIMES[[hill2_start] * len(rows)], average_range, **params)
+
+
 def level_rows(out: pd.DataFrame) -> list[tuple]:
     """(bar, kind, source, price, swing bar, bar it was known from) for every level."""
 
@@ -36,7 +41,7 @@ def level_rows(out: pd.DataFrame) -> list[tuple]:
 def test_known_levels_lists_every_resistance_and_support_known_at_the_bar():
     # with pivot_k=1: swing highs on bars 1, 3, 5 (known on 2, 4, 6); swing lows on bars 2, 5 (known on 3, 6);
     # the first day's high is 2015 and its low 1985, known from bar 4, the first bar of the next day
-    out = known_levels(level_bars(), TIMES[[3, 6]], pivot_k=1, lookback=5)
+    out = levels_at([3, 6], pivot_k=1, lookback=5)
     assert level_rows(out) == [
         (3, "resistance", "swing", 2015, 1, 2),
         (3, "support", "swing", 1985, 2, 3),
@@ -50,28 +55,50 @@ def test_known_levels_lists_every_resistance_and_support_known_at_the_bar():
 
 
 def test_known_levels_counts_the_last_lookback_bars_and_waits_for_confirmation():
-    six = level_rows(known_levels(level_bars(), TIMES[[6]], pivot_k=1, lookback=6))
+    six = level_rows(levels_at([6], pivot_k=1, lookback=6))
     assert (6, "resistance", "swing", 2015, 1, 2) in six
     # with pivot_k=2 the swing low on bar 2 is known only on bar 4; bar 3 is no swing high (bar 1 is higher)
-    assert level_rows(known_levels(level_bars(), TIMES[[3]], pivot_k=2, lookback=6)) == []
-    assert level_rows(known_levels(level_bars(), TIMES[[4]], pivot_k=2, lookback=6)) == [
+    assert level_rows(levels_at([3], pivot_k=2, lookback=6)) == []
+    assert level_rows(levels_at([4], pivot_k=2, lookback=6)) == [
         (4, "resistance", "prev_day", 2015, None, 4),
         (4, "support", "swing", 1985, 2, 4),
         (4, "support", "prev_day", 1985, None, 4),
     ]
 
 
+def test_known_levels_leaves_out_swings_from_hill_2_on_and_the_previous_day_when_switched_off():
+    # hill 2 starts on bar 5, so the swings on bar 5 don't count
+    assert level_rows(levels_at([6], hill2_start=5, pivot_k=1, lookback=5, prev_day=False)) == [
+        (6, "resistance", "swing", 2012, 3, 4),
+        (6, "support", "swing", 1985, 2, 3),
+    ]
+
+
+def test_known_levels_gives_each_level_its_merged_line():
+    # with an ATR of 4: 2012 and 2015 merge at 2013.5, then 2018 is 4.5 away; 1985 twice, and 1990 is 5 away
+    out = levels_at([6], atr_value=4, pivot_k=1, lookback=5)
+    assert [(r.price, r.line, TIMES.get_loc(r.line_confirmed)) for r in out.itertuples()] == [
+        (2012, 2013.5, 4),
+        (2018, 2018, 6),
+        (2015, 2013.5, 4),
+        (1985, 1985, 4),
+        (1990, 1990, 6),
+        (1985, 1985, 4),
+    ]
+
+
 def test_known_levels_stops_on_a_time_that_is_not_a_bar():
+    no_bar = pd.DatetimeIndex(["2024-01-10 20:10"], tz="UTC")
     with pytest.raises(ValueError, match="one of the bars"):
-        known_levels(level_bars(), pd.DatetimeIndex(["2024-01-10 20:10"], tz="UTC"))
+        known_levels(level_bars(), no_bar, TIMES[[0]], pd.Series(1.0, index=TIMES))
 
 
 def odd_config() -> dict:
     """Numbers unlike the defaults, so a value passed to the wrong argument shows."""
     cfg = copy.deepcopy(CFG)
     cfg["indicators"].update(rsi_len=9, atr_len=21)
-    cfg["pattern"].update(ob=65, os=25, max_gap=15, reset=45, entry_buf=3, entry_window=4)
-    cfg["sr"].update(pivot_k=3, lookback=100, tol_atr=0.8, prev_day_levels=False, day_roll_utc_hour=21)
+    cfg["pattern"].update(ob=65, os=25, max_gap=15, reset=45, peak_buf=2, entry_buf=3, entry_window=4)
+    cfg["sr"].update(pivot_k=3, lookback=100, merge_atr=0.6, tol_atr=1.7, prev_day_levels=False, day_roll_utc_hour=21)
     return cfg
 
 
@@ -90,6 +117,7 @@ def test_record_uses_the_config_numbers_on_both_sides(cfg):
             pattern["os"],
             pattern["max_gap"],
             pattern["reset"],
+            pattern["peak_buf"],
             pattern["entry_buf"],
             pattern["entry_window"],
         )
@@ -101,6 +129,7 @@ def test_record_uses_the_config_numbers_on_both_sides(cfg):
             sr["enabled"],
             sr["pivot_k"],
             sr["lookback"],
+            sr["merge_atr"],
             sr["tol_atr"],
             sr["prev_day_levels"],
             sr["day_roll_utc_hour"],
@@ -110,14 +139,26 @@ def test_record_uses_the_config_numbers_on_both_sides(cfg):
         pd.testing.assert_frame_equal(
             mine[direct.columns], direct.rename_axis("known_at"), check_freq=False, check_names=False
         )
-    expected = known_levels(
-        bars, pd.DatetimeIndex(setups["known_at"]), sr["pivot_k"], sr["lookback"], sr["day_roll_utc_hour"]
-    )
-    known_at = setups.set_index("setup_id")["known_at"]
-    pd.testing.assert_frame_equal(
-        levels.assign(at=known_at.loc[levels["setup_id"]].to_numpy()).drop(columns="setup_id")[expected.columns],
-        expected,
-    )
+        expected = known_levels(
+            bars,
+            pd.DatetimeIndex(direct.index),
+            pd.DatetimeIndex(direct["hill2_start"]),
+            average_range,
+            sr["pivot_k"],
+            sr["lookback"],
+            sr["merge_atr"],
+            sr["prev_day_levels"],
+            sr["day_roll_utc_hour"],
+        )
+        own = levels[levels["setup_id"].isin(mine["setup_id"])]
+        ids = own["setup_id"].map(mine.reset_index().set_index("setup_id")["known_at"]).rename("at")
+        pd.testing.assert_frame_equal(own.drop(columns="setup_id").reset_index(drop=True), expected.drop(columns="at"))
+        assert ids.tolist() == expected["at"].tolist()
+        # every line the filter kept is one of the lines on the setup's chart
+        kept = mine.dropna(subset=["sr_price"])
+        assert len(kept) > 0
+        for setup in kept.itertuples():
+            assert setup.sr_price in set(own.loc[own["setup_id"] == setup.setup_id, "line"])
 
 
 def test_record_ids_order_and_trigger():

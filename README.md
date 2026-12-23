@@ -29,9 +29,10 @@ bid = side(bars, "bid")  # plain open/high/low/close
 |---|---|
 | `src/forex_bot/data.py` | Load and check the yearly files, combine bars into any timeframe |
 | `src/forex_bot/indicators.py` | RSI, ATR and SMA; swing highs and lows; the previous day's high and low |
-| `src/forex_bot/detector.py` | RSI hills, every two-hill setup with its outcome (signal or why it was cancelled), the S/R filter with the level each signal was near, and the record of every setup with every resistance and support known at it, for shorts and longs |
+| `src/forex_bot/detector.py` | RSI hills, every two-hill setup with its outcome (signal or why it was cancelled), the S/R filter with the merged line each signal was near (`sr.enabled` in the config turns it on or off), and the record of every setup with every resistance and support known at it, for shorts and longs |
+| `src/forex_bot/viz.py` | Draw a recorded setup as a chart that stops where its outcome was known, and pick random setups to label |
 | `configs/` | Strategy settings |
-| `scripts/` | Command-line tools, such as building the yearly files from ticks |
+| `scripts/` | Command-line tools, such as building the yearly files from ticks and drawing the blind charts |
 | `tests/` | Tests, on made-up data |
 | `tool/` | The checks and git hooks |
 

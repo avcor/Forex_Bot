@@ -13,8 +13,9 @@ indicators:
 pattern:
   ob: 70                  # short side; long side mirrors with os
   os: 30
-  max_gap: 20             # bars between end of hill 1 and start of hill 2
+  max_gap: 24             # bars between end of hill 1 and start of hill 2
   reset: 50               # RSI closing through this between hills cancels the pattern
+  peak_buf: 1             # both hills must peak at RSI >= ob + peak_buf (<= os - peak_buf for longs)
   entry_buf: 2            # trigger when RSI closes <= ob - entry_buf (>= os + entry_buf for longs)
   entry_window: 3         # bars after hill 2 ends to see the trigger
 
@@ -22,7 +23,8 @@ sr:
   enabled: true           # test on and off
   pivot_k: 5
   lookback: 200
-  tol_atr: 0.5
+  merge_atr: 1            # levels this close become one line at their average price
+  tol_atr: 1
   prev_day_levels: true
   day_roll_utc_hour: 22
 

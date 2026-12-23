@@ -54,8 +54,9 @@ def two_hill_setups(
     side: Side,
     ob: float = 70,
     os: float = 30,
-    max_gap: int = 20,
+    max_gap: int = 24,
     reset: float = 50,
+    peak_buf: float = 1,
     entry_buf: float = 2,
     entry_window: int = 3,
 ) -> pd.DataFrame:
@@ -66,6 +67,8 @@ def two_hill_setups(
         max_gap      : hill 2 started more than `max_gap` bars after the bar that ended hill 1, so more than
                        `max_gap` bars lie between them. Known when hill 2 ends
         reset        : a bar between the hills closed below `reset` (above 100 - `reset` for a long).
+                       Known when hill 2 ends
+        small_hill   : either hill's peak RSI didn't reach `ob + peak_buf` (`os - peak_buf` for a long).
                        Known when hill 2 ends
         signal       : the first close with RSI at or below `ob - entry_buf` (at or above `os + entry_buf`
                        for a long), from the bar that ended hill 2 to `entry_window` bars after it. Known at
@@ -86,6 +89,7 @@ def two_hill_setups(
     level, reset_level, trigger = (
         (ob, reset, ob - entry_buf) if side == "short" else (-os, -(100 - reset), -(os + entry_buf))
     )
+    is_small = (sign * found["peak_rsi"] < level + peak_buf).tolist()
     flipped_rsi = sign * rsi.to_numpy(float)
 
     known_on, hill2_rows, outcomes = [], [], []
@@ -95,6 +99,8 @@ def two_hill_setups(
             outcome, bar = "max_gap", ended_on[i]
         elif (between < reset_level).any():
             outcome, bar = "reset", ended_on[i]
+        elif is_small[i - 1] or is_small[i]:
+            outcome, bar = "small_hill", ended_on[i]
         else:
             window_end = ended_on[i] + entry_window
             outcome, bar = "entry_window", window_end
@@ -130,123 +136,132 @@ def sr_filter(
     enabled: bool = True,
     pivot_k: int = 5,
     lookback: int = 200,
-    tol_atr: float = 0.5,
+    merge_atr: float = 1,
+    tol_atr: float = 1,
     prev_day: bool = True,
     day_roll_hour: int = 22,
 ) -> pd.DataFrame:
-    """The setups from `two_hill_setups`, with the resistance level each signal was near (support for a long).
+    """The setups from `two_hill_setups`, with the resistance line each signal was near (support for a long).
 
     Only signals are checked, on the signal bar, using what was known when it closed. Hill 2's high (low
-    for a long) must be within `tol_atr` x the signal bar's ATR of a level, above or below it. A level is:
-        swing     : a swing high (low) from `pivots`, confirmed by `pivot_k` bars on each side by the signal
-                    bar. Its bar must be one of the last `lookback` bars up to the signal bar, and before
-                    hill 2 started, so hill 2's own top never counts
-        prev_day  : the high (low) of the last finished trading day, if `prev_day`; days roll at
-                    `day_roll_hour` UTC. Used even when hill 2 made it
-    The nearest level is kept; on a tie, the earliest swing, then the previous day. With the filter
-    `enabled`, a signal with no level near enough becomes outcome `sr`. Switched off, every signal stays
-    a signal, and the level is still recorded where there is one.
+    for a long) must be within `tol_atr` x the signal bar's ATR of a line from `known_levels`, above or
+    below it. Only a line with at least one resistance in it counts (support for a long).
 
-    Columns added, empty where no level was kept:
-        sr_price      : the level
-        sr_source     : swing or prev_day
-        sr_swing_time : the open time of the swing bar (empty for prev_day)
-        sr_confirmed  : the open time of the bar from which the level was known: the bar that confirmed
-                        the swing, or the first bar of the signal bar's trading day
+    The nearest line is kept; on a tie, the lowest. With the filter `enabled`, a signal with no line near
+    enough becomes outcome `sr`. Switched off, every signal stays a signal, and the line is still recorded
+    where there is one.
+
+    Columns added, empty where no line was kept:
+        sr_price     : the line. Its swings and previous-day levels are the `known_levels` rows with this line
+        sr_confirmed : the open time of the bar from which every level in the line was known
     """
     if side not in ("short", "long"):
         raise ValueError(f"side must be 'short' or 'long', not {side!r}")
     if not (atr.index.equals(bars.index) and setups.index.equals(bars.index)):
         raise ValueError("setups and atr must be on the same bars, in the same order")
-    times = bar_times(bars)
-    extreme = "high" if side == "short" else "low"
-    swing_price = pivots(bars, pivot_k)[extreme].to_numpy()
-    confirmed_on = np.flatnonzero(~np.isnan(swing_price))
-    swing_bar = confirmed_on - pivot_k
-    swing_price = swing_price[confirmed_on]
-    prev_price = prev_day_levels(bars, day_roll_hour)[f"prev_{extreme}"].to_numpy()
-    day = trading_day(times, day_roll_hour)
-    day_opened = pd.Series(times, index=times).groupby(day).transform("first").to_numpy()
-    atr_now = atr.to_numpy(float)
-
     out = setups.copy()
-    is_signal = (out["outcome"] == "signal").fillna(False).to_numpy(bool)
-    signal_bars = np.flatnonzero(is_signal)
-    hill2_first = bars.index.get_indexer(pd.Index(out["hill2_start"].iloc[signal_bars]))
-    hill2_top = out["hill2_peak_price"].to_numpy(float)
-    kept: dict[int, tuple[float, str, pd.Timestamp, pd.Timestamp]] = {}
-    rejected = []
-    for bar, first in zip(signal_bars.tolist(), hill2_first.tolist(), strict=True):
-        usable = (confirmed_on <= bar) & (swing_bar > bar - lookback) & (swing_bar < first)
-        levels = [
-            (price, "swing", times[s], times[c])
-            for price, s, c in zip(swing_price[usable], swing_bar[usable], confirmed_on[usable], strict=True)
-        ]
-        if prev_day and not np.isnan(prev_price[bar]):
-            levels.append((prev_price[bar], "prev_day", pd.NaT, day_opened[bar]))
-        tolerance = tol_atr * atr_now[bar]  # no ATR yet: nothing is near
-        near = [level for level in levels if abs(hill2_top[bar] - level[0]) <= tolerance]
-        if near:
-            kept[bar] = min(near, key=lambda level: abs(hill2_top[bar] - level[0]))
-        elif enabled:
-            rejected.append(bar)
-    out.loc[bars.index[rejected], "outcome"] = "sr"
+    signals = out[(out["outcome"] == "signal").fillna(False).to_numpy(bool)]
+    at = pd.DatetimeIndex(signals.index)
+    levels = known_levels(
+        bars, at, pd.DatetimeIndex(signals["hill2_start"]), atr, pivot_k, lookback, merge_atr, prev_day, day_roll_hour
+    )
+    kind = "resistance" if side == "short" else "support"
+    lines = levels.loc[levels["kind"] == kind, ["at", "line", "line_confirmed"]].drop_duplicates()
+    distance = (lines["line"] - lines["at"].map(signals["hill2_peak_price"])).abs()
+    # no ATR yet compares False: nothing is near
+    near = lines.assign(distance=distance)[distance <= tol_atr * lines["at"].map(atr)]
+    nearest = near.sort_values(["at", "distance", "line"]).drop_duplicates("at").set_index("at")
+    if enabled:
+        out.loc[at.difference(pd.DatetimeIndex(nearest.index)), "outcome"] = "sr"
+    kept = nearest[["line", "line_confirmed"]].set_axis(["sr_price", "sr_confirmed"], axis=1)
+    return pd.concat([out, kept.reindex(bars.index)], axis=1)
 
-    rows = list(kept)
-    at = bars.index[rows]
-    columns = ["sr_price", "sr_source", "sr_swing_time", "sr_confirmed"]
-    found = pd.DataFrame([kept[bar] for bar in rows], index=at, columns=columns)
-    found = found.astype({"sr_price": float, "sr_source": str})
-    for column in ("sr_swing_time", "sr_confirmed"):
-        found[column] = pd.to_datetime(found[column], utc=True).dt.as_unit(times.unit)
-    return pd.concat([out, found.reindex(bars.index)], axis=1)
+
+def merge_levels(prices: np.ndarray, width: float) -> np.ndarray:
+    """The line each price belongs to, once prices close together are merged into one line at their average.
+
+    The two closest lines merge first (on a tie, the lowest two), and this repeats until every two lines are
+    more than `width` apart. A line's price is the average of all the prices in it.
+    With no width yet (NaN), nothing merges.
+    """
+    order = np.argsort(prices, kind="stable")
+    lines = [[price] for price in prices[order].tolist()]
+    while len(lines) > 1:
+        gaps = np.diff([np.mean(line) for line in lines])
+        closest = int(gaps.argmin())
+        if not gaps[closest] <= width:
+            break
+        lines[closest] += lines.pop(closest + 1)
+    merged = np.empty(len(prices))
+    merged[order] = [np.mean(line) for line in lines for _ in line]
+    return merged
 
 
 def known_levels(
-    bars: pd.DataFrame, at: pd.DatetimeIndex, pivot_k: int = 5, lookback: int = 200, day_roll_hour: int = 22
+    bars: pd.DataFrame,
+    at: pd.DatetimeIndex,
+    hill2_start: pd.DatetimeIndex,
+    atr: pd.Series,
+    pivot_k: int = 5,
+    lookback: int = 200,
+    merge_atr: float = 1,
+    prev_day: bool = True,
+    day_roll_hour: int = 22,
 ) -> pd.DataFrame:
-    """Every resistance and support known at the close of each bar in `at`, for checking S/R by eye.
+    """Every resistance and support known at the close of each bar in `at`, and the line each one is part of.
 
-    Resistance is a swing high or the previous day's high; support is a swing low or the previous day's
-    low. A swing counts once confirmed by `pivot_k` bars on each side, if its bar is one of the last
-    `lookback` bars up to that bar. Unlike `sr_filter`, swings inside the hills are listed too.
+    Resistance is a swing high or the previous day's high; support is a swing low or the previous day's low:
+        swing     : from `pivots`, confirmed by `pivot_k` bars on each side by that bar. Its bar must be one of
+                    the last `lookback` bars up to that bar, and before the setup's `hill2_start` (one for each
+                    bar in `at`), so hill 2's own top never counts
+        prev_day  : the high and low of the last finished trading day, if `prev_day`; days roll at
+                    `day_roll_hour` UTC. Used even when hill 2 made it
+    Levels within `merge_atr` x that bar's ATR are merged into one line, resistance and support together, as
+    `merge_levels` describes. The lines are what the S/R filter uses.
 
     One row per level, in the order of `at`, resistance before support, swings (in the order they were
     known) before the previous day's:
-        at            : the bar it was known at
-        kind          : resistance or support
-        source        : swing or prev_day
-        price         : the level
-        swing_time    : the open time of the swing bar (empty for prev_day)
-        confirmed     : the open time of the bar from which the level was known
+        at             : the bar it was known at
+        kind           : resistance or support
+        source         : swing or prev_day
+        price          : the level
+        swing_time     : the open time of the swing bar (empty for prev_day)
+        confirmed      : the open time of the bar from which the level was known: the bar that confirmed the
+                         swing, or the first bar of the trading day
+        line           : the price of the merged line it is part of
+        line_confirmed : the open time of the bar from which every level in that line was known
     """
     times = bar_times(bars)
-    rows_at = times.get_indexer(at)
-    if (rows_at < 0).any():
-        raise ValueError("every time in `at` must be one of the bars")
+    rows_at, hill2_first = times.get_indexer(at), times.get_indexer(hill2_start)
+    if (rows_at < 0).any() or (hill2_first < 0).any():
+        raise ValueError("every time in `at` and `hill2_start` must be one of the bars")
     swings = pivots(bars, pivot_k)
     previous = prev_day_levels(bars, day_roll_hour)
     day = trading_day(times, day_roll_hour)
     day_opened = pd.Series(times, index=times).groupby(day).transform("first").to_numpy()
     kinds = (("resistance", "high"), ("support", "low"))
     confirmed_on = {name: np.flatnonzero(swings[name].notna().to_numpy()) for _, name in kinds}
+    merge_width = merge_atr * atr.to_numpy(float)
 
     rows: list[tuple[Any, ...]] = []
-    for bar in rows_at.tolist():
+    for bar, first in zip(rows_at.tolist(), hill2_first.tolist(), strict=True):
+        found: list[tuple[Any, ...]] = []
         for kind, name in kinds:
             c = confirmed_on[name]
-            c = c[(c <= bar) & (c - pivot_k > bar - lookback)]
+            c = c[(c <= bar) & (c - pivot_k > bar - lookback) & (c - pivot_k < first)]
             for confirmed in c.tolist():
                 price = swings[name].iloc[confirmed]
-                rows.append((times[bar], kind, "swing", price, times[confirmed - pivot_k], times[confirmed]))
+                found.append((times[bar], kind, "swing", price, times[confirmed - pivot_k], times[confirmed]))
             price = previous[f"prev_{name}"].iloc[bar]
-            if not np.isnan(price):
-                rows.append((times[bar], kind, "prev_day", price, pd.NaT, day_opened[bar]))
-    columns = ["at", "kind", "source", "price", "swing_time", "confirmed"]
-    out = pd.DataFrame(rows, columns=columns).astype({"kind": str, "source": str, "price": float})
+            if prev_day and not np.isnan(price):
+                found.append((times[bar], kind, "prev_day", price, pd.NaT, day_opened[bar]))
+        lines = merge_levels(np.array([level[3] for level in found], dtype=float), merge_width[bar])
+        rows += [(*level, line) for level, line in zip(found, lines.tolist(), strict=True)]
+    columns = ["at", "kind", "source", "price", "swing_time", "confirmed", "line"]
+    out = pd.DataFrame(rows, columns=columns).astype({"kind": str, "source": str, "price": float, "line": float})
     for column in ("at", "swing_time", "confirmed"):
         out[column] = pd.to_datetime(out[column], utc=True).dt.as_unit(times.unit)
-    return out
+    return out.assign(line_confirmed=out.groupby(["at", "line"])["confirmed"].transform("max"))
 
 
 def setup_record(bars: pd.DataFrame, cfg: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -260,14 +275,14 @@ def setup_record(bars: pd.DataFrame, cfg: dict[str, Any]) -> tuple[pd.DataFrame,
         known_at         : the bar where the outcome was known; a chart of the setup ends here
         trigger          : the bar whose RSI close gave the entry signal (signal and sr only)
         hill1_*, hill2_* : the two hills, as `hills` gives them
-        sr_*             : the S/R level the signal was near, as `sr_filter` gives it
-    levels: every resistance and support known at each setup's known_at, as `known_levels` gives them,
-        with the setup_id in place of `at`
+        sr_*             : the S/R line the signal was near, as `sr_filter` gives it
+    levels: every resistance and support known at each setup's known_at and the line it is part of, as
+        `known_levels` gives them, with the setup_id in place of `at`
     """
     pattern, sr = cfg["pattern"], cfg["sr"]
     rsi = indicators.rsi(bars["close"], cfg["indicators"]["rsi_len"])
     atr = indicators.atr(bars, cfg["indicators"]["atr_len"])
-    per_side = []
+    per_side, levels_per_side = [], []
     for side in ("short", "long"):
         found = two_hill_setups(
             bars,
@@ -277,6 +292,7 @@ def setup_record(bars: pd.DataFrame, cfg: dict[str, Any]) -> tuple[pd.DataFrame,
             os=pattern["os"],
             max_gap=pattern["max_gap"],
             reset=pattern["reset"],
+            peak_buf=pattern["peak_buf"],
             entry_buf=pattern["entry_buf"],
             entry_window=pattern["entry_window"],
         )
@@ -288,6 +304,7 @@ def setup_record(bars: pd.DataFrame, cfg: dict[str, Any]) -> tuple[pd.DataFrame,
             enabled=sr["enabled"],
             pivot_k=sr["pivot_k"],
             lookback=sr["lookback"],
+            merge_atr=sr["merge_atr"],
             tol_atr=sr["tol_atr"],
             prev_day=sr["prev_day_levels"],
             day_roll_hour=sr["day_roll_utc_hour"],
@@ -295,6 +312,18 @@ def setup_record(bars: pd.DataFrame, cfg: dict[str, Any]) -> tuple[pd.DataFrame,
         found = found.dropna(subset=["outcome"]).rename_axis("known_at").reset_index()
         found.insert(0, "side", side)
         per_side.append(found)
+        levels = known_levels(
+            bars,
+            pd.DatetimeIndex(found["known_at"]),
+            pd.DatetimeIndex(found["hill2_start"]),
+            atr,
+            pivot_k=sr["pivot_k"],
+            lookback=sr["lookback"],
+            merge_atr=sr["merge_atr"],
+            prev_day=sr["prev_day_levels"],
+            day_roll_hour=sr["day_roll_utc_hour"],
+        )
+        levels_per_side.append(levels.assign(side=side))
     setups = pd.concat(per_side, ignore_index=True)
     setups["side"] = setups["side"].astype(str)
     # stable, so on a bar where both sides settle (RSI would need to jump from one side to the other) shorts stay first
@@ -304,8 +333,7 @@ def setup_record(bars: pd.DataFrame, cfg: dict[str, Any]) -> tuple[pd.DataFrame,
     first = ["setup_id", "side", "outcome", "known_at", "trigger"]
     setups = setups[first + [c for c in setups.columns if c not in first]]
 
-    at = pd.DatetimeIndex(setups["known_at"].unique())
-    levels = known_levels(bars, at, sr["pivot_k"], sr["lookback"], sr["day_roll_utc_hour"])
-    # a bar where both sides settled gives both setups the same levels
-    levels = setups[["setup_id", "known_at"]].merge(levels, left_on="known_at", right_on="at")
-    return setups, levels.drop(columns=["known_at", "at"])
+    levels = setups[["setup_id", "side", "known_at"]].merge(
+        pd.concat(levels_per_side, ignore_index=True), left_on=["side", "known_at"], right_on=["side", "at"]
+    )
+    return setups, levels.drop(columns=["side", "known_at", "at"])
